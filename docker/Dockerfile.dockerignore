@@ -1,0 +1,23 @@
+# Allowlist: only the files the Dockerfile COPYs enter the build context.
+# BuildKit uses <Dockerfile name>.dockerignore in preference to a .dockerignore at
+# the context root, which is how this applies without touching files outside docker/.
+*
+!nodeJS/src/peerTree.js
+!nodeJS/src/cronoTreeCell.js
+!nodeJS/src/cronoTreeObj.js
+!nodeJS/src/ptreeReceptorObj.js
+!nodeJS/src/DStreamMgrObj.js
+!nodeJS/src/shellFarmerDB.js
+!mySQLTemplates/shellFarmer.sql
+!docker/package.json
+!docker/package-lock.json
+!docker/bin
+!docker/shims
+!docker/stubs
+!docker/vendor
+!docker/db-init
+!nodeJS/src/shardTreeCell.js
+!nodeJS/src/shardTreeObj.js
+!mySQLTemplates/shardTreeTpl.sql
+!docker/shims-wg
+!docker/wg

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.js text eol=lf
+shims/* text eol=lf
+shims-wg/* text eol=lf
+wg/* text eol=lf

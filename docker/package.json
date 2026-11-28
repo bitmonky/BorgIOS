@@ -1,0 +1,16 @@
+{
+  "name": "borgios-docker-deps",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Exact-pinned npm dependencies for the BorgIOS cronoTreeCell and shardTreeCell container. selfsigned is only used by bin/prepare.js to make the TLS certificate (no openssl CLI in the image).",
+  "license": "GPL-3.0",
+  "dependencies": {
+    "axios": "1.7.9",
+    "bitcoinjs-lib": "5.2.0",
+    "elliptic": "6.5.7",
+    "mysql": "2.18.1",
+    "mysql2": "3.11.5",
+    "node-schedule": "2.1.1",
+    "selfsigned": "2.4.1"
+  }
+}

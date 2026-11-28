@@ -1,0 +1,85 @@
+# Checklist: does it work?
+
+Run from the `docker/` folder. Container names assume the project name `borgios`
+(`borgios-node1-1`, `borgios-db-1`, and so on). Commands work in PowerShell and bash unless noted.
+
+## Build
+
+- [ ] `docker compose build` finishes. Expect the images `borgios-node:local` and `borgios-db:local`.
+- [ ] `docker compose config | grep -E "ports:|type: bind|privileged|docker.sock"` prints nothing
+      (PowerShell: `docker compose config | Select-String "ports:|type: bind|privileged|docker.sock"`).
+
+## Default profile: one node
+
+- [ ] `docker compose up -d`, then `docker compose ps`. Within about 2 minutes `db` and `node1` are `healthy`
+      and `secrets-init` has exited with code 0.
+- [ ] `docker compose logs node1` shows `node list empty: this node starts as ROOT`,
+      `Connected to shellFarmer database` and `PtreeReceptor running on port 13397`.
+- [ ] `docker compose exec node1 node /opt/borgios/bin/probe.js` prints `http status: 200` and a
+      `rootTime` close to your clock.
+- [ ] `docker compose exec db sh -c 'mariadb -uroot -p"$(cat /run/borg-secrets/db_root_password)" shellFarmer -e "show tables"'`
+      lists `tblWhiteList`, `tblFarmer` and `borg_replay_log`.
+
+## Testnet profile: three nodes
+
+- [ ] `docker compose --profile testnet up -d`. `node2` and `node3` become `healthy` within about 3 minutes.
+- [ ] `docker compose logs node1 | grep watchEndPoints` shows `lnode` reaching 3.
+- [ ] `docker compose stop node2`, wait a minute, then `docker compose start node2`. `node1` and `node3` stay up.
+
+## Shardnet profile: storage cell
+
+- [ ] `docker compose --profile shardnet up -d`. `shard1` to `shard3` and `sdb1` to `sdb3` become `healthy`.
+- [ ] `docker compose exec shard2 node /opt/borgios/bin/shardclient.js test 198.51.100.22 198.51.100.23 100000`
+      prints `shardOK` with `nStored 2`, then `identical=true` for the fetch.
+- [ ] `docker compose exec shard1 ls /peerTree/ftree` lists `<hash>.srd` files.
+
+## Isolation
+
+- [ ] `docker inspect borgios-node1-1 --format 'user={{.Config.User}} caps_add={{.HostConfig.CapAdd}} ro={{.HostConfig.ReadonlyRootfs}} priv={{.HostConfig.Privileged}} ports={{.HostConfig.PortBindings}} binds={{.HostConfig.Binds}}'`
+      shows `user=10001:10001`, `caps_add=[]`, `ro=true`, `priv=false`, `ports=map[]`, `binds=[]`.
+- [ ] `docker inspect borgios-node1-1 --format '{{range .Mounts}}{{.Type}} {{.Destination}}{{"\n"}}{{end}}'`
+      lists only `volume` and `tmpfs` entries, no `bind`.
+- [ ] `docker network inspect borgios_testnet --format 'internal={{.Internal}}'` prints `internal=true`.
+- [ ] `docker ps --format '{{.Names}} {{.Ports}}'` shows no published ports.
+- [ ] `docker compose exec node1 sh -c 'touch /opt/x; echo rc=$?'` fails with `Read-only file system`.
+- [ ] `docker compose exec node1 cat /run/borg-secrets/db_root_password` fails with `Permission denied`.
+- [ ] Outbound connections fail. Each of these prints `fail` or `timeout`, never `connected`:
+      `docker compose exec node1 node -e "require('net').connect({host:'1.1.1.1',port:443,timeout:4000}).on('connect',()=>console.log('connected')).on('error',e=>console.log('fail',e.code)).on('timeout',function(){console.log('timeout');this.destroy()})"`
+      (repeat with `8.8.8.8` port 53).
+
+## Persistence
+
+- [ ] Note `docker compose exec node1 sh -c 'cut -c1-60 /peerTree/keys/peerTreeNet.key'`, run
+      `docker compose restart node1`, and run it again. The output is the same, and the new log has
+      `reusing existing TLS key pair`.
+- [ ] `docker compose down` then `docker compose up -d`: passwords and database are kept
+      (`secrets-init` prints `already exists, kept`).
+
+## The clock
+
+- [ ] `docker compose exec node1 date -s '@0'` fails with `Operation not permitted`; the host time does not change.
+- [ ] Set `BORG_TEST_SKEW_MS_NODE3=-600000` in `.env` and run
+      `docker compose --profile testnet up -d --force-recreate node3`. After about 4 minutes
+      `docker compose exec node3 node /opt/borgios/bin/probe.js` shows a time within about two minutes of
+      `node1`'s, and node3 is still running. Remove the setting and recreate node3 afterwards.
+
+## wg profile
+
+Needs the settings from [AGENT-SETUP.md](AGENT-SETUP.md).
+
+- [ ] `docker compose --profile wg up -d wg-gw db-wg node-wg`. `wg-gw` is `healthy` once a handshake has happened.
+- [ ] `docker logs borgios-wg-gw-1` shows `egress lock in place`, `wireguard mode: kernel` (or `userspace`),
+      a `latest handshake` line, and the default route through `wg0`.
+- [ ] From the node, `https://api.ipify.org` returns the relay's public address:
+      `docker exec borgios-node-wg-1 node -e "require('https').get('https://api.ipify.org',r=>r.pipe(process.stdout))"`.
+- [ ] From the node, the Docker gateway addresses and the cloud metadata address `169.254.169.254` time out,
+      and the database `10.213.79.5:3306` connects.
+- [ ] With `BORG_NODE_LIST_URL` empty, the node log says `BORG_NODE_LIST_URL is empty` and the container exits with code 78.
+- [ ] `docker compose logs node-wg | grep trace-in` shows the peers' own addresses as the source of inbound requests.
+- [ ] A node whose address is not yet whitelisted logs `UKNOWN_NO_SOUP_4U`, then `next attempt in 60 s`.
+      After the address is whitelisted a later attempt joins and the log reports status `online`.
+
+## Clean up
+
+- [ ] `docker compose --profile testnet --profile shardnet down -v` and `docker volume ls --filter name=borgios`
+      lists no `borgios_` volumes.

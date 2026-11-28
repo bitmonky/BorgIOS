@@ -1,0 +1,509 @@
+# BorgIOS: one cronoTreeCell node (plus its MariaDB), and optional private test
+# networks. Read README-docker.md.
+#
+#   docker compose up -d                       db + node1 (a lone root node)
+#   docker compose --profile testnet up -d     adds node2 and node3 (same tree)
+#   docker compose --profile shardnet up -d    a 3-node storage-cell test network
+#   docker compose --profile wg up -d          one node joining an existing network (see AGENT-SETUP.md)
+#
+# Safe by default: the only network (borgios_testnet) is `internal: true`, so no
+# container can reach the public internet, admin.bitmonky.com, web.bitmonky.com
+# or anything else outside the project. No ports are published (Docker cannot
+# publish ports of containers that sit only on an internal network). No host
+# directories are mounted: state lives in named volumes only.
+#
+# Run from this directory. The build context is the repository root (..).
+
+name: borgios
+
+x-node-hardening: &node-hardening
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  init: true
+  pids_limit: 128
+  mem_limit: 256m
+  memswap_limit: 256m
+  cpus: 0.5
+  restart: "on-failure:10"
+  logging: {driver: json-file, options: {max-size: "5m", max-file: "3"}}
+  tmpfs:
+    # cwd of the cell: it writes keys/ (a volume mounts over it), DStream/,
+    # cronoTreeCellNodeErrors.log and shellfarmerdbconf here. Lost on stop.
+    - /peerTree:uid=10001,gid=10001,mode=0700,size=64m
+    - /tmp:uid=10001,gid=10001,mode=0700,size=16m
+  healthcheck:
+    test: ["CMD", "node", "/opt/borgios/bin/healthcheck.js"]
+    interval: 15s
+    timeout: 5s
+    retries: 5
+    start_period: 90s
+
+x-node-image: &node-image
+  image: borgios-node:local
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+    target: app
+    args:
+      NODE_IMAGE: ${NODE_IMAGE:-node:20.18.1-bookworm-slim}
+      BORGIOS_REV: ${BORGIOS_REV:-unknown}
+
+x-node-env: &node-env
+  BORG_MODE: testnet
+  BORG_FAKE_PING: ${BORG_FAKE_PING:-1}
+  BORG_DB_USER: shellFarmerDBA
+  BORG_DB_PASS_FILE: /run/borg-secrets/db_app_password
+  BORG_DB_FORWARD: 198.51.100.5:3306
+
+services:
+
+  # ---- one-shot: create DB passwords in a volume on first start --------------
+  # The only container that runs as root. No network at all, read-only rootfs,
+  # one capability (CHOWN), sees only the secrets volume.
+  secrets-init:
+    <<: *node-image
+    user: "0:0"
+    entrypoint: ["/opt/borgios/bin/init-secrets.sh"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    restart: "no"
+    volumes:
+      - borg_secrets:/secrets
+
+  # ---- MariaDB: internal network only, no published port ---------------------
+  db:
+    image: borgios-db:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: db
+      args:
+        MARIADB_IMAGE: ${MARIADB_IMAGE:-mariadb:11.4.4}
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+    environment:
+      MARIADB_DATABASE: shellFarmer
+      MARIADB_USER: shellFarmerDBA
+      MARIADB_PASSWORD_FILE: /run/borg-secrets/db_app_password
+      MARIADB_ROOT_PASSWORD_FILE: /run/borg-secrets/db_root_password
+      MARIADB_ROOT_HOST: localhost        # no remote root
+      MARIADB_AUTO_UPGRADE: "0"
+      # Root accepts joinReq only from addresses in tblWhiteList;
+      # seeded at first init by db-init/10-borgios-schema.sh (198.51.100.x only).
+      BORG_WHITELIST_IPS: "198.51.100.11,198.51.100.12,198.51.100.13"
+    command:
+      - --skip-name-resolve
+      - --local-infile=0
+      - --symbolic-links=0
+      - --max-connections=50
+      - --innodb-buffer-pool-size=64M
+    # Official entrypoint starts as root, fixes datadir ownership, then drops to
+    # the mysql user. These five capabilities are what it needs.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    init: true
+    pids_limit: 256
+    mem_limit: 512m
+    cpus: 1.0
+    restart: "on-failure:10"
+    logging: {driver: json-file, options: {max-size: "5m", max-file: "3"}}
+    tmpfs:
+      - /run/mysqld
+      - /tmp
+    volumes:
+      - borg_dbdata:/var/lib/mysql
+      - borg_secrets:/run/borg-secrets:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.5
+
+  # ---- node1: root of the test tree (empty node list) ------------------------
+  node1:
+    <<: [*node-image, *node-hardening]
+    hostname: node1
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *node-env
+      BORG_NODE_NAME: node1
+      BORG_BOOTSTRAP_IPS: ""
+    volumes:
+      - node1_keys:/peerTree/keys
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.11
+
+  # ---- node2, node3: only with --profile testnet ------------------------------
+  node2:
+    <<: [*node-image, *node-hardening]
+    profiles: ["testnet"]
+    hostname: node2
+    depends_on:
+      node1: {condition: service_healthy}
+    environment:
+      <<: *node-env
+      BORG_NODE_NAME: node2
+      BORG_BOOTSTRAP_IPS: "198.51.100.11"
+    volumes:
+      - node2_keys:/peerTree/keys
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.12
+
+  node3:
+    <<: [*node-image, *node-hardening]
+    profiles: ["testnet"]
+    hostname: node3
+    depends_on:
+      node1: {condition: service_healthy}
+    environment:
+      <<: *node-env
+      BORG_NODE_NAME: node3
+      BORG_BOOTSTRAP_IPS: "198.51.100.11,198.51.100.12"
+      # 0 normally. TEST-PLAN.md sets this negative to watch time discipline.
+      BORG_TEST_CLOCK_SKEW_MS: ${BORG_TEST_SKEW_MS_NODE3:-0}
+    volumes:
+      - node3_keys:/peerTree/keys
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.13
+
+  # ---------------------------------------------------------------------------
+  # 'shardnet' profile: the STORAGE cell (shardTreeCell, peer port 13350, receptor 13355)
+  # as a private 3-node test network on the same isolated testnet network. Each node has
+  # its own MariaDB because shardTreeObj.js hardcodes the database name `shardTree`.
+  #   docker compose --profile shardnet up -d
+  # Shard bytes live on a named volume per node, mounted at /peerTree/ftree.
+  # ---------------------------------------------------------------------------
+  sdb1: &shard-db
+    image: borgios-db:local
+    profiles: ["shardnet"]
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+    environment: &shard-db-env
+      MARIADB_DATABASE: shellFarmer
+      MARIADB_USER: shellFarmerDBA
+      MARIADB_PASSWORD_FILE: /run/borg-secrets/db_app_password
+      MARIADB_ROOT_PASSWORD_FILE: /run/borg-secrets/db_root_password
+      MARIADB_ROOT_HOST: localhost
+      MARIADB_AUTO_UPGRADE: "0"
+      BORG_SHARDTREE_DB: "1"
+      BORG_WHITELIST_IPS: "198.51.100.21,198.51.100.22,198.51.100.23"
+    command: &shard-db-cmd
+      - --skip-name-resolve
+      - --local-infile=0
+      - --symbolic-links=0
+      - --max-connections=50
+      - --innodb-buffer-pool-size=64M
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    init: true
+    pids_limit: 256
+    mem_limit: 512m
+    cpus: 1.0
+    restart: "on-failure:10"
+    logging: {driver: json-file, options: {max-size: "5m", max-file: "3"}}
+    tmpfs: [/run/mysqld, /tmp]
+    healthcheck: &shard-db-hc
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    volumes:
+      - sdb1_data:/var/lib/mysql
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.31
+
+  sdb2:
+    <<: *shard-db
+    volumes:
+      - sdb2_data:/var/lib/mysql
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.32
+
+  sdb3:
+    <<: *shard-db
+    volumes:
+      - sdb3_data:/var/lib/mysql
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.33
+
+  shard1: &shard-node
+    <<: [*node-image, *node-hardening]
+    profiles: ["shardnet"]
+    hostname: shard1
+    mem_limit: 512m
+    memswap_limit: 512m
+    depends_on:
+      sdb1: {condition: service_healthy}
+    environment: &shard-env
+      <<: *node-env
+      BORG_CELL: shardTreeCell
+      BORG_PORT: "13350"
+      BORG_STORE_CAP_GB: ${BORG_STORE_CAP_GB:-5}
+      BORG_DB_FORWARD: 198.51.100.31:3306
+      BORG_NODE_NAME: shard1
+      BORG_BOOTSTRAP_IPS: ""
+    volumes:
+      - shard1_keys:/peerTree/keys
+      - shard1_store:/peerTree/ftree
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.21
+
+  shard2:
+    <<: *shard-node
+    hostname: shard2
+    depends_on:
+      sdb2: {condition: service_healthy}
+      shard1: {condition: service_healthy}
+    environment:
+      <<: *shard-env
+      BORG_DB_FORWARD: 198.51.100.32:3306
+      BORG_NODE_NAME: shard2
+      BORG_BOOTSTRAP_IPS: "198.51.100.21"
+    volumes:
+      - shard2_keys:/peerTree/keys
+      - shard2_store:/peerTree/ftree
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.22
+
+  shard3:
+    <<: *shard-node
+    hostname: shard3
+    depends_on:
+      sdb3: {condition: service_healthy}
+      shard1: {condition: service_healthy}
+    environment:
+      <<: *shard-env
+      BORG_DB_FORWARD: 198.51.100.33:3306
+      BORG_NODE_NAME: shard3
+      BORG_BOOTSTRAP_IPS: "198.51.100.21,198.51.100.22"
+    volumes:
+      - shard3_keys:/peerTree/keys
+      - shard3_store:/peerTree/ftree
+      - borg_secrets:/run/borg-secrets:ro
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.23
+
+  # ---------------------------------------------------------------------------
+  # 'wg' profile: a WireGuard (layer 3) tunnel to a static-IP relay, for a node that
+  # joins an existing network from behind a home connection. Peers' connections
+  # arrive with their REAL source addresses (the relay DNATs without source NAT), and the
+  # node's outbound goes out through wg0 as the relay's address <RELAY_PUBLIC_IP>.
+  # See AGENT-SETUP.md.
+  #
+  #   docker compose --profile wg up -d wg-gw db-wg node-wg
+  #
+  # Topology: wg-gw owns the network namespace (wg_internal: internal:true, to reach the db;
+  # wg_uplink: one bridge used only for the UDP uplink). node-wg has network_mode
+  # service:wg-gw, so it shares that namespace. The egress lock (iptables, wg/run-gw.sh)
+  # lives in that namespace; the node has no capabilities and cannot change it.
+  # BorgIOS is alpha: no real funds or keys.
+  # ---------------------------------------------------------------------------
+  wg-gw:
+    image: borgios-wg:local
+    profiles: ["wg"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: wg
+      args:
+        WG_IMAGE: ${WG_IMAGE:-alpine:3.22.8}
+    # root inside (it configures wg0, routes, iptables) but with NET_ADMIN as the only capability
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    init: true
+    pids_limit: 32
+    mem_limit: 64m
+    cpus: 0.25
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: "2m", max-file: "3"}}
+    dns: [1.1.1.1, 1.0.0.1]          # queries leave through wg0 (default route), never the uplink
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    environment:
+      WG_ENDPOINT: ${WG_ENDPOINT:-}
+      WG_SERVER_PUBKEY: ${WG_SERVER_PUBKEY:-}   # public key
+      WG_ADDRESS: ${WG_ADDRESS:-10.99.0.2/24}
+      WG_MTU: ${WG_MTU:-1380}
+      WG_INTERNAL_PREFIX: "10.213.79."
+      WG_DB_IP: 10.213.79.5
+      BORG_PORT: ${BORG_PORT:-13350}
+      NODE_UID: "10001"
+    secrets:
+      - source: wg_key
+        target: wg_key
+    tmpfs:
+      - /run:mode=0755,size=1m
+      - /tmp:mode=1777,size=1m
+    healthcheck:
+      test: ["CMD", "/opt/wg/healthcheck.sh"]
+      interval: 15s
+      timeout: 8s
+      retries: 4
+      start_period: 30s
+    networks:
+      wg_internal:
+        ipv4_address: 10.213.79.2
+      wg_uplink: {}
+
+  db-wg:
+    image: borgios-db:local
+    profiles: ["wg"]
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+    environment:
+      MARIADB_DATABASE: shellFarmer
+      MARIADB_USER: shellFarmerDBA
+      MARIADB_PASSWORD_FILE: /run/borg-secrets/db_app_password
+      MARIADB_ROOT_PASSWORD_FILE: /run/borg-secrets/db_root_password
+      MARIADB_ROOT_HOST: localhost
+      MARIADB_AUTO_UPGRADE: "0"
+      BORG_SHARDTREE_DB: "1"
+    command:
+      - --skip-name-resolve
+      - --local-infile=0
+      - --symbolic-links=0
+      - --max-connections=50
+      - --innodb-buffer-pool-size=64M
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    init: true
+    pids_limit: 256
+    mem_limit: 512m
+    cpus: 1.0
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: "5m", max-file: "3"}}
+    tmpfs:
+      - /run/mysqld
+      - /tmp
+    volumes:
+      - wg_dbdata:/var/lib/mysql
+      - borg_secrets:/run/borg-secrets:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    networks:
+      wg_internal:
+        ipv4_address: 10.213.79.5
+
+  node-wg:
+    <<: [*node-image, *node-hardening]
+    profiles: ["wg"]
+    network_mode: "service:wg-gw"     # shares the gateway's network namespace (no hostname, no networks here)
+    mem_limit: 512m
+    memswap_limit: 512m
+    restart: unless-stopped            # wg-run.sh keeps its own 60 s backoff between attempts
+    depends_on:
+      db-wg: {condition: service_healthy}
+      wg-gw: {condition: service_healthy}
+    environment:
+      BORG_MODE: wg
+      BORG_I_UNDERSTAND_NO_REAL_FUNDS: ${BORG_I_UNDERSTAND_NO_REAL_FUNDS:-}
+      BORG_NODE_NAME: wg1
+      BORG_CELL: ${BORG_CELL:-shardTreeCell}
+      BORG_PORT: ${BORG_PORT:-13350}
+      BORG_STORE_CAP_GB: ${BORG_STORE_CAP_GB:-5}
+      # Empty by default: the node REFUSES to start (never a lone Genesis root).
+      BORG_NODE_LIST_URL: ${BORG_NODE_LIST_URL:-}
+      BORG_RETRY_S: ${BORG_RETRY_S:-60}
+      BORG_JOIN_GRACE_S: ${BORG_JOIN_GRACE_S:-90}
+      BORG_TRACE_PEERS: ${BORG_TRACE_PEERS:-1}
+      BORG_DB_USER: shellFarmerDBA
+      BORG_DB_PASS_FILE: /run/borg-secrets/db_app_password
+      BORG_DB_FORWARD: 10.213.79.5:3306
+    volumes:
+      - wg_keys:/peerTree/keys
+      - wg_store:/peerTree/ftree
+      - borg_secrets:/run/borg-secrets:ro
+networks:
+  testnet:
+    driver: bridge
+    internal: true                 # the safety switch: no route out of the project
+    ipam:
+      config:
+        # TEST-NET-2 (RFC 5737), never routable, and NOT in the private ranges
+        # that peerTree.js isPrivate() recognises. That matters: the code treats
+        # a non-private interface address as the node's public address and does not
+        # call api.ipify.org. The node addresses above are fixed, so do not
+        # change this subnet.
+        - subnet: 198.51.100.0/24
+          gateway: 198.51.100.1
+  wg_internal:
+    driver: bridge
+    internal: true                 # wg profile: db and the gateway's inner leg; no route out
+    ipam:
+      config:
+        - subnet: 10.213.79.0/24
+          gateway: 10.213.79.1
+  wg_uplink:
+    driver: bridge                 # used ONLY by wg-gw for the UDP uplink to the relay
+volumes:
+  borg_secrets:     # generated DB passwords (root-owned, modes in init-secrets.sh)
+  borg_dbdata:      # MariaDB data
+  node1_keys:       # TLS key, node identity key peerTreeNet.key, node list, portals
+  node2_keys:
+  node3_keys:
+
+  wg_dbdata:      # wg profile
+  wg_keys:
+  wg_store:
+  sdb1_data:        # shardnet profile
+  sdb2_data:
+  sdb3_data:
+  shard1_keys:
+  shard2_keys:
+  shard3_keys:
+  shard1_store:
+  shard2_store:
+  shard3_store:
+
+secrets:
+  # wg profile: the WireGuard private key. The host path comes from docker/.env
+  # (WG_KEY_FILE, git-ignored). The default points at a file that does not exist: the
+  # other profiles do not use it.
+  wg_key:
+    file: ${WG_KEY_FILE:-./.wg-key-not-set}
