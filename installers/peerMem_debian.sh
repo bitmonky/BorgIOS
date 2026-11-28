@@ -38,8 +38,6 @@ mkdir /mnt/db/dumps
 cd /peerTree
 
 curl https://admin.bitmonky.com/bitMDis/peerTree.js          -o peerTree.js
-# served from git until ftreeFileMgrCell is the repo
-curl https://raw.githubusercontent.com/bitmonky/borgIOS/main/nodeJS/src/sFarmAccountant.js  -o sFarmAccountant.js
 curl https://admin.bitmonky.com/bitMDis/peerCrypt.js         -o peerCrypt.js
 curl https://admin.bitmonky.com/bitMDis/addslashes.js        -o addslashes.js
 curl https://admin.bitmonky.com/bitMDis/mkyDatef.js          -o mkyDatef.js
@@ -119,11 +117,13 @@ else
 fi
 
 # create random password
-PASSWDDB="$(openssl rand -hex 18)"
-USERID="peerShardDBA"
-echo "{\"user\":\"${USERID}\",\"pass\":\"${PASSWDDB}\"}" > dbconf
 
+CELLTYPE="peerMemoryCell"
+PASSWDDB="$(openssl rand -hex 18)"
+USERID="${CELLTYPE}DBA"
+echo "{\"user\":\"${USERID}\",\"pass\":\"${PASSWDDB}\"}" > ${CELLTYPE}.dbconf
 PBRAIN="peerBrain"
+
 # If /root/.my.cnf exists then it won't ask for root password
 #if [ -f /root/.my.cnf ]; then
 

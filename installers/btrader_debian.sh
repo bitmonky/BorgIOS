@@ -6,9 +6,9 @@ echo "=== BTrader Organism Installer (PeerTree) ==="
 # ---------------------------------------------------------
 # Firewall
 # ---------------------------------------------------------
-ufw allow 11396/tcp   # PeerTree network
-ufw allow 11398/tcp   # Monitor port
-# 11397 receptor stays closed unless manually opened
+ufw allow 11400/tcp   # PeerTree network
+ufw allow 11401/tcp   # Monitor port
+ufw allow 11402/tcp   # Receptor stays closed unless manually opened
 
 # ---------------------------------------------------------
 # Disable NTP (PeerTree uses chrony discipline)
@@ -37,10 +37,9 @@ cd /peerTree
 # Download PeerTree core libs
 # ---------------------------------------------------------
 curl https://admin.bitmonky.com/bitMDis/peerTree.js          -o peerTree.js
-# served from git until ftreeFileMgrCell is the repo
-curl https://raw.githubusercontent.com/bitmonky/borgIOS/main/nodeJS/src/sFarmAccountant.js  -o sFarmAccountant.js
 curl https://admin.bitmonky.com/bitMDis/DStreamMgrObj.js     -o DStreamMgrObj.js
 curl https://admin.bitmonky.com/bitMDis/peerCrypt.js         -o peerCrypt.js
+curl https://admin.bitmonky.com/bitMDis/shellFarmerDB.js     -o shellFarmerDB.js
 curl https://admin.bitmonky.com/bitMDis/addslashes.js        -o addslashes.js
 curl https://admin.bitmonky.com/bitMDis/mkyDatef.js          -o mkyDatef.js
 curl https://admin.bitmonky.com/bitMDis/networkWebConsole.js -o networkWebConsole.js
@@ -128,9 +127,14 @@ mysql ${DBNAME} < /mnt/db/dumps/btraderSchema.sql
 
 echo "Database initialized."
 
+# Get Shell Farmer Database
+
+curl https://admin.bitmonky.com/shellfarmer_debian.sh | bash
+
 # ---------------------------------------------------------
 # Done
 # ---------------------------------------------------------
 echo "=== BTrader install complete ==="
 echo "DB credentials stored in /peerTree/btraderdbconf"
+
 

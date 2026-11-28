@@ -51,6 +51,28 @@ CREATE TABLE IF NOT EXISTS tblFarmerCell (
 -- time -- so an access is always charged the price that was in force when it
 -- happened, and an old invoice stays re-verifiable.
 -- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS tblCellTypeRegistry (
+  cregId        BIGINT AUTO_INCREMENT PRIMARY KEY,
+  cregUID       VARCHAR(84) NOT NULL,
+  recpPort      BIGINT NOT NULL,
+  netPort       BIGINT NOT NULL, 
+  monPort       BIGINT NOT NULL,
+  wsPort        BIGINT NOT NULL,
+  maxChildren   INT NOT NULL,
+  netName       VARCHAR(54) NOT NULL,
+  UNIQUE KEY ndxCregUID (cregUID),
+  KEY ndxGregUID (cregUID),
+  KEY ndxNetName (netName)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS tblCellEndPoints (
+  endpId        BIGINT AUTO_INCREMENT PRIMARY KEY,
+  endpCregUID   VARCHAR(84) NOT NULL,
+  endpIP        VARCHAR(100) NOT NULL,
+  KEY idx_lookup (endpId),
+  KEY ndxGregUID (endpCregUID)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
 CREATE TABLE IF NOT EXISTS tblRateCard (
   id            BIGINT AUTO_INCREMENT PRIMARY KEY,
 
