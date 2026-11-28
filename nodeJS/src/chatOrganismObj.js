@@ -6,8 +6,8 @@ const PtreeReceptor       = require('./ptreeReceptorObj');
 const PtreeWebSoc         = require('./ptreeWebSocObj');
 const {MkyWebConsole}     = require('./networkWebConsole.js');
 const {BorgIOSptreeAPI}   = require("./borgIOSptreeAPI.js");
+const {BChatDB}           = require('./bchatDB.js');
 
-const db            = require('./bchatDB');
 const crypto        = require('crypto');
 const borgMaxChats  = 100;
 
@@ -176,7 +176,8 @@ class ChatOrganismObj {
     this.isRoot       = null;
     this.status       = 'starting';
     this.net          = peerTree;
-    this.db           = db.getConnection();
+    this.dbm          = new BChatDB(this);
+    this.db           = this.dbm.init();
     this.receptor     = null;
     this.websoc       = null;
     this.net.DStream.attachCell(this); // Attach network binary transport.

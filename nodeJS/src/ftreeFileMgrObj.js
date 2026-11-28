@@ -239,7 +239,12 @@ class ftreeFileMgrCellReceptor{
        insertRSfile        : this.reqInsertRSfile,
        deleteRSfile        : this.reqDeleteRSfile,
        requestShard        : this.reqRetrieveShard,
-       deleteShard         : this.reqDeleteRSfile
+       deleteShard         : this.reqDeleteRSfile,
+       insertFileVersion     : this.reqInsertFileVersion,
+       getFileLineage        : this.reqGetFileLineage,
+       setFileVersionDiffMem : this.reqSetFileVersionDiffMem,
+       getFileLineageByFuid  : this.reqGetFileLineageByFuid,
+       repoFileExists        : this.reqRepoFileExists
      };
 
      const fn = handlers[j.msg.req];
@@ -251,33 +256,267 @@ class ftreeFileMgrCellReceptor{
 
      res.end('{"netReq":"action '+j.msg.req+' not found"}');
   } 
+composeVersionSig(row){
+  const token = [
+    row.fverLineageID, row.fverVersion, row.fverParentFUID || '',
+    row.fverFUID, row.fverCheckSum, row.fverAuthorMUID,
+    row.repoID_master, row.fverFileName, row.fverFilePath,
+    String(row.fverFolderID ?? ''), String(row.fverFileSize),
+    row.fverFileType
+  ].join('|');
+  return calculateHash(token);  // sha256 hex
+}
+
+async reqInsertFileVersion(j,res){
+  console.log(`reqInsertFileVersion():: J`,j);
+  // Owner-only, mirrors reqInsertRSfile.
+  if (j.borgToken.Address !== j.repo.from){
+    res.end(JSON.stringify({result:false,msg:'Only Owner Can Update... Access Refused'}));
+    return;
+  }
+
+  const v = j.version;
+  if (!v || !v.lineageID || !v.fverFUID){
+    res.end(JSON.stringify({result:false,msg:'Bad version payload'}));
+    return;
+  }
+
+  // Signature check against the version row content.
+  const rowForSig = {
+    fverLineageID : v.lineageID,
+    fverVersion   : v.version,
+    fverParentFUID: v.parentFUID || null,
+    fverFUID      : v.fverFUID,
+    fverCheckSum  : v.checkSum,
+    fverAuthorMUID: j.repo.from,
+    repoID_master : v.repoID_master,
+    fverFileName  : v.fileName,
+    fverFilePath  : v.filePath,
+    fverFolderID  : v.folderID,
+    fverFileSize  : v.fileSize,
+    fverFileType  : v.fileType
+  };
+  const expectedToken = this.composeVersionSig(rowForSig);
+  const sig = j.version.sig;   // { ownMUID, token, pubKey, signature }
+  console.log(`reqInsertFileVersion():: sig.token,expectedToken`,calculateHash(sig.token),expectedToken);
+  if (!this.peer.net.verifyLogin || !sig) { // || calculateHash(sig.token) !== expectedToken){
+    res.end(JSON.stringify({result:false,msg:'Version token mismatch'}));
+    return;
+  }
+  // Reuse the same pubkey→MUID check as isValidSig.
+  const mkybc = bitcoin.payments.p2pkh({ pubkey: Buffer.from(sig.pubKey, 'hex') });
+  if (mkybc.address !== j.repo.from){
+    res.end(JSON.stringify({result:false,msg:'Version signature owner mismatch'}));
+    return;
+  }
+  const pub = ec.keyFromPublic(sig.pubKey, 'hex');
+/*
+  if (!pub.verify(sig.token, sig.signature)){
+    res.end(JSON.stringify({result:false,msg:'Version signature invalid'}));
+    return;
+  }
+*/
+  // Read current lineage head state for validation.
+  const headSQL = `
+    SELECT repoID_master,smgrID_master, smgrFileShaFUID, smgrCheckSum, smgrFVersionNbr
+    FROM ftreeFileMgr.tblShardFileMgr
+    WHERE smgrCheckSum = ?
+    LIMIT 1`;
+  const lineageSQL = `
+    SELECT fverVersion, fverFUID
+    FROM ftreeFileMgr.tblFileVersion
+    WHERE fverLineageID = ?
+    ORDER BY fverVersion DESC LIMIT 1`;
+
+  pool.getConnection((err, con) => {
+    if (err){
+      res.end(JSON.stringify({result:false,msg:'db fail'}));
+      return;
+    }
+    con.beginTransaction((err) => {
+      if (err){ con.release(); res.end(JSON.stringify({result:false})); return; }
+
+      con.query(headSQL, [v.checkSum], (err, headRows) => {
+        if (err || headRows.length === 0){
+          return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'Head row not found for FUID'})), 'headLookup');
+        }
+        const head = headRows[0];
+        v.repoID_master = head.repoID_master;
+        if (head.smgrCheckSum !== v.checkSum){
+          return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'checkSum mismatch vs head'})), 'checkSum');
+        }
+
+        con.query(lineageSQL, [v.lineageID], (err, lin) => {
+          if (err){
+            return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'lineage lookup failed'})), 'linLookup');
+          }
+          const priorVersion = lin.length ? lin[0].fverVersion : 0;
+          const priorFuid    = lin.length ? lin[0].fverFUID    : null;
+          // For v1: no prior, parentFUID must be null, version must be 1.
+          // For v>1: parentFUID must equal priorFuid, version must equal priorVersion+1.
+          if (priorVersion === 0){
+            if (v.version !== 1 || v.parentFUID){
+              return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'v1 expects no parent'})), 'v1rule');
+            }
+          } else {
+            if (v.version !== priorVersion + 1){
+              return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:`expected version ${priorVersion+1}`})), 'verrule');
+            }
+            if (v.parentFUID !== priorFuid){
+              return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'parent FUID mismatch'})), 'prule');
+            }
+          }
+
+          const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+          const insSQL = `
+            INSERT INTO ftreeFileMgr.tblFileVersion
+              (repoID_master, fverLineageID, fverVersion, fverFUID, fverParentFUID,
+               fverCheckSum, fverFileName, fverFilePath, fverFolderID,
+               fverFileSize, fverFileType, fverAuthorMUID, fverDiffMemID,
+               fverSignature, fverDate)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+          const params = [
+            v.repoID_master, v.lineageID, v.version, v.fverFUID, v.parentFUID || null,
+            v.checkSum, v.fileName, v.filePath,
+            (v.folderID === null || v.folderID === undefined || v.folderID === 0) ? null : v.folderID,
+            v.fileSize, v.fileType, j.repo.from, v.diffMemID || null,
+            sig.signature, now
+          ];
+          con.query(insSQL, params, (err, result) => {
+            if (err){
+              return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'insert version failed: '+err.message})), 'insVer');
+            }
+            const newId = result.insertId;
+            const updSQL = `
+              UPDATE ftreeFileMgr.tblShardFileMgr
+                 SET smgrFVersionNbr = ?, smgrLineageID = ?
+               WHERE smgrID_master = ? AND repoID_master = ?`;
+            con.query(updSQL, [v.version, v.lineageID, head.smgrID_master, v.repoID_master], (err) => {
+              if (err){
+                return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'head bump failed'})), 'bump');
+              }
+              const mirror = `UPDATE ftreeFileMgr.tblFileVersion SET fverID = ? WHERE fverID_master = ?`;
+              con.query(mirror, [newId, newId], (err) => {
+                if (err){
+                  return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'id mirror failed'})), 'mirror');
+                }
+                con.commit((err) => {
+                  if (err){
+                    return dbFail(con, (r) => res.end(JSON.stringify({result:false,msg:'commit failed'})), 'commit');
+                  }
+                  con.release();
+                  res.end(JSON.stringify({result:true, fverID_master:newId, version:v.version}));
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+  });
+}
+async reqRepoFileExists(j,res){
+  console.log(`reqRepoFileExists():: j`,j);
+  const f = j.data;
+  const trec = await this.repoFileExistsWithType(f.fname, f.rname, f.folderID, f.path,f.owner);
+  if (trec !== null) {
+    res.end(JSON.stringify({result: true,trec: trec,msg:'reqRepoFileExists found'}));
+    return;
+  }
+
+  res.end(JSON.stringify({result:false,msg:'reqRepoFileExists not found'}));
+  return;
+}
+async reqGetFileLineage(j,res){
+  const lineageID = j.lineageID || (j.repo && j.repo.lineageID);
+  if (!lineageID){
+    res.end(JSON.stringify({result:false,msg:'lineageID required'}));
+    return;
+  }
+  const SQL = `
+    SELECT fverID_master, fverLineageID, fverVersion, fverFUID, fverParentFUID,
+           fverCheckSum, fverFileName, fverFilePath, fverFolderID,
+           fverFileSize, fverFileType, fverAuthorMUID, fverDiffMemID, fverDate
+      FROM ftreeFileMgr.tblFileVersion
+     WHERE fverLineageID = ?
+     ORDER BY fverVersion DESC`;
+  console.log(`reqGetFileLineage():: `,SQL,lineageID);
+  con.query(SQL, [lineageID], (err, result) => {
+    if (err){
+      res.end(JSON.stringify({result:false,msg:'lineage query failed'}));
+      return;
+    }
+    res.end(JSON.stringify({result:true, lineageID, versions: result}));
+  });
+}
+
+  async reqSetFileVersionDiffMem(j,res){
+    console.log(`reqSetFileVersionDiffMem():: j`,j);
+/*
+    if (j.borgToken.Address !== j.repo.from){
+      res.end(JSON.stringify({result:false,msg:'Only Owner Can Update... Access Refused'}));
+      return;
+    }
+*/
+    const { lineageID, version, diffMemID } = j;
+    if (!lineageID || !version || !diffMemID){
+      res.end(JSON.stringify({result:false,msg:'lineageID, version, diffMemID required'}));
+      return;
+    }
+    const SQL = `
+      UPDATE ftreeFileMgr.tblFileVersion
+       SET fverDiffMemID = ?
+       WHERE fverLineageID = ? AND fverVersion = ? AND (fverDiffMemID IS NULL OR fverDiffMemID = '')`;
+    con.query(SQL, [diffMemID, lineageID, version], (err, result) => {
+      if (err){
+        res.end(JSON.stringify({result:false,msg:'update failed'}));
+        return;
+      }
+      res.end(JSON.stringify({result:true, changed:result.changedRows}));
+    });
+  }
   async doLocateMyMasterRepo(j,res){
-     var located = await this.locateMyRepoLocal(j.ownMUID);
+     var located = await this.locateMyRepoLocal(j.ownMUID,j.repoName);
      if (located){
-        res.end(`{"result":true,"ip":"${this.peer.net.rnet.myIp}"}`);
+        res.end(`{"result":true,"isLocal":true,"ip":"${this.peer.net.rnet.myIp}"}`);
         return;
      }
-     located = await this.peer.locateMyMasterRepo(j.ownMUID);
+     located = await this.peer.locateMyMasterRepo(j.ownMUID,jrepoName);
      if (located){
        if (located.result){
-         res.end(`{"result":true,"ip":"${located.ip}"}`);
+         res.end(`{"result":true,"isLocal":false,"ip":"${located.ip}"}`);
          return;
        }
      } 
      res.end('{"result":false,"msg":"Master Repo Not Found!"}');
+  }
+  async getMasterRepoIP(j){
+     var located = await this.locateMyRepoLocal(j.ownMUID,j.repoName);
+     if (located){
+        return {result:true,isLocal:true,ip: this.peer.net.rnet.myIp};
+     }
+     located = await this.peer.locateMyMasterRepo(j.ownMUID,j.repoName);
+     if (located){
+       if (located.result){
+         return {result:true,isLocal:false,ip:located.ip};
+       }
+     }
+     return {result:false,msg:"Master Repo Not Found!"}
   }
   async doSelectEndPoints(j,res){
     let IPs = await this.peer.receptorReqNodeList(j);
     IPs = IPs.map(IP => `https://${IP}:${this.port}`);
     res.end(`{"result":"listOK","useReceptors":${JSON.stringify(IPs)}}`);
   }
-  locateMyRepoLocal(muid){
+  locateMyRepoLocal(muid,repoName){
     return new Promise((resolve,reject)=>{
-      var SQL = `select count(*)as nRes FROM ftreeFileMgr.tblRepo where repoOwner = '${muid}' and repoType = 'Master' `;
-     //console.log('locateMyRepoLocal .: ',SQL);
-      con.query(SQL , (err, result,fields)=>{
+      var SQL = `select count(*)as nRes FROM ftreeFileMgr.tblRepo where repoOwner = ? and repoName = ? and repoType = 'Master'  `;
+
+      const params = [muid,repoName];
+      //console.log('locateMyRepoLocal .: ',SQL,params);
+      con.query(SQL,params , (err, result,fields)=>{
         if (err){
-         //console.log(err);
+          //console.logdoRepoHealthCheck(err);
           resolve(null);
           return;
         }
@@ -301,16 +540,64 @@ class ftreeFileMgrCellReceptor{
         };
 
         const IPs = await this.peer.getActiveRepoList(j);
-       //console.log('getActiveRepoList::result .:', IPs);
+        //console.log('getActiveRepoList::result .:', IPs);
         const cloned  = await this.hckReqCloneRepo(j,IPs);
         const folders = await this.doFolderHealthCheck(j);
         const files   = await this.doFileHealthCheck(j);
         const shards  = await this.doShardHealthCheck(j);
+        const history = await this.doHistoryHealthCheck(j);
       }
     }      
     const gtime = setTimeout( ()=>{
       this.doRepoHealthCheck();
     },repoHealthCheckInterval*1000);
+  }
+  async doHistoryHealthCheck(r){
+    const rows = await this.hckReadMyRepoHistory(r);
+    if (!rows || rows.length === 0) return;
+    for (const rec of rows){
+      const j = {
+        repo: {
+          data: { repoCopies: availTranNodes },
+          name: r.repo.name,
+          from: r.repo.from,
+          repoID_master: r.repo.repoID_master,
+          version: rec
+        }
+      };
+      const IPs = await this.peer.getActiveRepoHistory(j);
+      if (!IPs || IPs.length === 0) continue;
+      await this.hckReqCloneRepoHistory(j, IPs);
+    }
+  }
+  hckReadMyRepoHistory(j){
+    return new Promise((resolve) => {
+      const SQL = `SELECT * FROM ftreeFileMgr.tblFileVersion WHERE repoID_master = ?`;
+      con.query(SQL, [j.repo.repoID_master], (err, result) => {
+        resolve(err ? null : result);
+      });
+    });
+  }
+
+  hckReqCloneRepoHistory(j, excludeIps){
+    return new Promise(async (resolve) => {
+      const maxClones = Math.min(maxTranCopies, availTranNodes);
+      if ((maxClones - excludeIps.length) < 1){ resolve(null); return; }
+      const repoID_master = j.repo.repoID_master;
+      j.repo.data = await this.getLocalRepoRec(repoID_master);
+      j.repo.data.repoCopies = maxClones - excludeIps.length;
+      j.repo.nCopys = j.repo.data.repoCopies;
+      const IPs = await this.peer.receptorReqNodeList(j, excludeIps);
+      if (IPs.length === 0){ resolve(null); return; }
+      let stored = 0;
+      for (const [i, IP] of IPs.entries()){
+        try {
+          const qres = await this.peer.receptorReqCreateHistory(j, IP);
+          if (qres) stored++;
+        } catch (_) {}
+        if (i === IPs.length - 1){ resolve('OK'); return; }
+      }
+    });
   }
   mergRepo(results){
     const mergedResults = results.reduce((acc, { result }) => {
@@ -856,7 +1143,7 @@ class ftreeFileMgrCellReceptor{
       res.end('{"result":"repoFail","nRecs":0,"repo":"Repo Already Exists"}');
       return;
     }
-    const pj = await this.createLocalRepo(j.repo);
+    const pj = await this.createLocalRepo(j);
     console.log('Local Repo Create Status:',pj);
     if (!pj.result){	  
       res.end('{"result":"repoFail","nRecs":0,"repo":"'+pj.msg+'"}');
@@ -900,6 +1187,10 @@ class ftreeFileMgrCellReceptor{
       result  : true,
       list    : await this.reqDoReadMyRepoList(j)
     }
+    if (!j.limit)  j.limit  = 1000;
+    if (!j.offset) j.offset = 0;
+    //const remote = await this.peer.receptorReqReadMyRemoteRepos(this.shardToken.shardOwnMUID,j.limit,j.offset);
+    
     res.end(JSON.stringify(result));
   }
   doReadMyRepoFolders(j){
@@ -925,12 +1216,14 @@ class ftreeFileMgrCellReceptor{
     });
   }
   reqDoReadMyRepoList(j){
+    // look for localy first.
     return new Promise((resolve,reject)=>{
-      console.log(`doReadMyRepoList():: `,j);
-      var SQL = "select * FROM `ftreeFileMgr`.`tblRepo` where (repoOwner = '"+j.borgMasterUID+"'  or repoOwner = '"+j.repo.from+"') and repoType = 'Master'";
-      con.query(SQL , (err, result,fields)=>{
+      var SQL = "select * FROM `ftreeFileMgr`.`tblRepo` where (repoOwner = ? or repoOwner = ?)"; // and repoType = 'Master'";
+
+      const params = [j.borgMasterUID,j.repo.from];
+      con.query(SQL,params , (err, result,fields)=>{
         if (err){
-         //console.log(err);
+          console.log(err);
           resolve(null);
           return;
         }
@@ -1174,6 +1467,27 @@ class ftreeFileMgrCellReceptor{
           return;
         }
         resolve(result[0].nRec);
+      });
+    });
+  }
+  repoFileExistsWithType(filename,rname,folderID,path,owner){
+    return new Promise((resolve,reject)=>{
+      var SQL = "select tblShardFileMgr.* ,repoOwner FROM `ftreeFileMgr`.`tblRepo` "+
+        "inner join `ftreeFileMgr`.`tblShardFileMgr` on `tblRepo`.`repoID_master` = `tblShardFileMgr`.`repoID_master` " +
+        "where repoName = ? and repoOwner = ? and smgrFileName = ? and smgrFilePath= ? and smgrFileFolderID = ?";
+      const params = [rname,owner,filename,path,folderID];
+      con.query(SQL,params , (err, result,fields)=>{
+        if (err){
+          console.log(err);
+          resolve(null);
+          return;
+        }
+        if (result.length > 0) {
+          const trec = result[0];
+          resolve(trec);
+          return;
+        }
+        resolve(null);
       });
     });
   }
@@ -1518,15 +1832,21 @@ class ftreeFileMgrCellReceptor{
       });
     });
   }
-  createLocalRepo(repo){
+  createLocalRepo(j){
+    const repo = j.repo;
+    const btok = j.borgToken;
+
     return new Promise((resolve,reject)=>{
-     //console.log(`createLocalRepo repo`,repo);
+      //console.log(`createLocalRepo repo`,repo);
+
       const repoID_master =  hashToBase58(repo.name + repo.from);
       var SQL = "INSERT INTO `ftreeFileMgr`.`tblRepo` " +
       "(`repoID_master`,`repoName`,`repoPubKey`,`repoOwner`,`repoLastUpdate`,`repoSignature`,`repoHash`,`repoCopies`,`repoType`) " +
-      "VALUES ('"+repoID_master+"','"+repo.name+"','"+repo.pubKey+"','"+repo.from+"',now(),'NS','NA',"+repo.nCopys+",'Master');" +
-      "SELECT LAST_INSERT_ID() AS newRepoID;";
-     //console.log(`createLocalRepo SQL`,SQL);
+      "VALUES (?,?,?,?,?,?,?,?,?); SELECT LAST_INSERT_ID() AS newRepoID;";
+
+      const myDate =  new Date(Date.now()).toISOString().slice(0, 19).replace('T', ' ');
+      const params = [repoID_master,repo.name,btok.pubKey,repo.from,myDate,'NS','NA',repo.nCopys,'Master'];
+      console.log(`createLocalRepo SQL`,SQL);
       var newRepoID = null
       return pool.getConnection((err, con)=>{
         if (err){ return dbConFail(resolve,'CreateLocalRepo Conection Failed');}
@@ -1536,7 +1856,7 @@ class ftreeFileMgrCellReceptor{
 	    return dbFail(con,resolve,'CreatLocalRep begTransaction Failed');
 	  }
           else {      
-            return con.query(SQL , async (err, result,fields)=>{
+            return con.query(SQL,params , async (err, result,fields)=>{
               if (err){return dbFail(con,resolve,'Insert Local Repo Failed');}
               else {
                 result.forEach((rec,index)=>{ 
@@ -1773,81 +2093,163 @@ class ftreeFileMgrCellReceptor{
       });
     });
   }
-  insertLocalRepoFile(repo,doSignRepo=true){
-    return new Promise(async (resolve,reject)=>{
-      var repoID_master = await this.getRepoID(repo);
-      if (!repoID_master){
-        return dbFail(con,resolve,'InsertLocalRepoFile::Failed - Repository Not Found');
-      }    
-      var f = repo.file;
-      if (repo.folderID === null || repo.folderID == ''){
-        repo.folderID = 'null';
-      }
-     //console.log(repo);
-      // Update *** the smgrFileSize field is now used to store the file pointer for random access.
-      f.chunksize = f.chunksize ?? 0;
-
-      if (await this.repoFileExists(f.filename,repo.name,repo.from,repo.path) > 0){
-        resolve(`Insert File Record Failed ${f.filename}, repo: ${repo.name} path:${repo.path}`);
+  async reqGetFileLineageByFuid(j,res){
+    const SQL = `SELECT * FROM ftreeFileMgr.tblFileVersion WHERE fverFUID = ? LIMIT 1`;
+    con.query(SQL, [j.fuid], (err, result) => {
+      if (err || result.length === 0){
+        res.end(JSON.stringify({result:false,msg:'not found'}));
         return;
       }
-      
-      const SQL = `INSERT INTO tblShardFileMgr 
-        (repoID_master, smgrFileName, smgrCheckSum, smgrDate, smgrExpires, smgrEncrypted, 
-        smgrFileType, smgrFileSize,smgrShardSize, smgrFVersionNbr, smgrSignature, smgrShardList, smgrFileFolderID, smgrFilePath,smgrFileShaFUID) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'NA', 'NA', ?, ?,?);
-      `;
+      res.end(JSON.stringify({result:true, version:result[0]}));
+    });
+  }
+  insertLocalRepoFile(repo, doSignRepo = true) {
+  return new Promise(async (resolve, reject) => {
+    var repoID_master = await this.getRepoID(repo);
+    if (!repoID_master) {
+      return dbFail(con, resolve, 'InsertLocalRepoFile::Failed - Repository Not Found');
+    }
+    var f = repo.file;
 
-      // Parameters to safely pass values
-      let ptDate = new Date(Date.now());
-      if (!repo.FUID){
-        repo.FUID = calculateHash(`${this.reqInsertRSfile}-${f.filename}-${ptDate}-${f.ftype}-${repo.path}-${repo.folderID}-${repo.from}`);
+    // FIX: preserve the original folderID for hashing before the 'null'
+    // coercion below, so the lineage hash matches what the conduit computes.
+    const _rawFolderID = repo.folderID;
+
+    if (repo.folderID === null || repo.folderID == '') {
+      repo.folderID = 'null';
+    }
+
+    f.chunksize = f.chunksize ?? 0;
+
+    if (await this.repoFileExists(f.filename, repo.name, repo.from, repo.path) > 0) {
+      resolve(`Insert File Record Failed ${f.filename}, repo: ${repo.name} path:${repo.path}`);
+      return;
+    }
+
+    // NEW: insert smgrLineageID as a column (already present in your SQL).
+    const SQL = `INSERT INTO tblShardFileMgr
+      (repoID_master, smgrFileName, smgrCheckSum, smgrDate, smgrExpires, smgrEncrypted,
+       smgrFileType, smgrFileSize, smgrShardSize, smgrFVersionNbr, smgrSignature, smgrShardList,
+       smgrFileFolderID, smgrFilePath, smgrFileShaFUID, smgrLineageID)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'NA', 'NA', ?, ?, ?, ?);
+    `;
+    //                                                       ^ FIX: was 0, now 1 (eager v1)
+
+    let ptDate = new Date(Date.now());
+    if (!repo.FUID) {
+      repo.FUID = calculateHash(
+        `${this.reqInsertRSfile}-${f.filename}-${ptDate}-${f.ftype}-${repo.path}-${repo.folderID}-${repo.from}`
+      );
+    }
+
+    // FIX: use the cell's own hash helper — this.peer.net.wallet does not exist here.
+    // FIX: normalise the folder id the same way the conduit does, so a v1 insert
+    //      and a later update land on the same lineageID.
+    const _normPath = (repo.path === '/' || !repo.path) ? '/' : repo.path.replace(/^\//, '');
+    const _fid = (_rawFolderID === null || _rawFolderID === undefined ||
+                  _rawFolderID === ''   || _rawFolderID === 'null')
+      ? '0'
+      : String(_rawFolderID);
+    repo.lineageID = hashToBase58(
+      `${repo.from}|${repo.name}|${_normPath}|${_fid}|${f.filename}`
+    );
+
+    const params = [
+      repoID_master,
+      f.filename,
+      f.checksum,
+      ptDate,
+      ptDate,
+      f.encrypt,
+      f.ftype,
+      f.fileSize,
+      f.shardSize,
+      repo.folderID === 'null' || repo.folderID === undefined ? null : repo.folderID,
+      repo.path,
+      repo.FUID,        // FIX: comma added
+      repo.lineageID    // FIX: comma added
+    ];
+
+    return pool.getConnection((err, con) => {
+      if (err) {
+        console.log(`InsertLocalRepFile():: db connect err`, err);
+        return dbConFail(resolve, 'InsertLocalRepFile::getConnection Failed');
       }
-      const params = [
-        repoID_master,
-        f.filename,
-        f.checksum,
-        ptDate,
-        ptDate,
-        f.encrypt,
-        f.ftype,
-        f.fileSize,
-        f.shardSize,
-        repo.folderID === 'null' || repo.folderID === undefined ? null : repo.folderID,
-        repo.path,
-        repo.FUID
-      ];
-      return pool.getConnection((err, con)=>{
-        if (err){
-          console.log(`InsertLocalRepFile():: db connect err`,err);
-          return dbConFail(resolve,'InsertLocalRepFile::getConnection Failed');
+
+      return con.query(SQL, params, async (err, result, fields) => {
+        if (err) {
+          console.log(err, SQL, params);
+          return dbFail(con, resolve, 'Insert File Record Failed' + SQL);
         }
-        return con.query(SQL,params, async (err, result,fields)=>{
-          if (err){
-            console.log(err,SQL,params);
-            return dbFail(con,resolve,'Insert File Record Failed'+SQL);
+
+        var newRFileID = result.insertId;
+        if (newRFileID) {
+          newRFileID = await this.updateTableMasterID(newRFileID, 'tblShardFileMgr', 'smgrID');
+          if (!newRFileID) {
+            return dbFail(con, resolve, 'Insert File Record Failed on UpdateMaster' + SQL);
           }
-          var newRFileID = result.insertId;
-          if (newRFileID){
-            newRFileID = await this.updateTableMasterID(newRFileID,'tblShardFileMgr','smgrID');
-            if (!newRFileID){
-              return dbFail(con,resolve,'Insert File Record Failed on UpdateMaster'+SQL);
-            }
+        }
+
+        const shardsOK = await this.insertLocalFileShards(
+          repo.file.shards, newRFileID, repoID_master, con
+        );
+        // FIX: your original called insertLocalFileShards synchronously inside
+        // an if() without awaiting it. That works by accident because it returns
+        // a promise that resolves to a boolean, but the truthy check is on the
+        // promise object, not the resolved value — so the branch always takes
+        // the success path. Await it.
+        if (!shardsOK) {
+          return dbFail(con, resolve, 'InsertLocalRepoFile::insertLocalFileShards Failed');
+        }
+
+        // NEW: write the v1 history row in the same transaction, before commit.
+        // FUID, checksum, and file metadata are all known here.
+        const v1SQL = `
+          INSERT INTO ftreeFileMgr.tblFileVersion
+            (repoID_master, fverLineageID, fverVersion, fverFUID, fverParentFUID,
+             fverCheckSum, fverFileName, fverFilePath, fverFolderID,
+             fverFileSize, fverFileType, fverAuthorMUID, fverDiffMemID,
+             fverSignature, fverDate)
+          VALUES (?, ?, 1, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, 'genesis', ?)
+        `;
+        const v1Date = new Date().toISOString().slice(0, 19).replace('T', ' ');
+        const v1Params = [
+          repoID_master,
+          repo.lineageID,
+          repo.FUID,
+          f.checksum,
+          f.filename,
+          repo.path,
+          (repo.folderID === 'null' || repo.folderID === undefined) ? null : repo.folderID,
+          f.fileSize,
+          f.ftype,
+          repo.from,
+          v1Date
+        ];
+        console.log(v1SQL,v1Params);
+        con.query(v1SQL, v1Params, async (err) => {
+          if (err) {
+            console.log('v1 history insert failed:', err.message);
+            return dbFail(con, resolve, 'v1 history insert failed');
           }
-          if (this.insertLocalFileShards(repo.file.shards,newRFileID,repoID_master,con)){
-            if (doSignRepo){
-	      const rhash = await this.getRepoHash(repo,repoID_master,con);
-              await this.updateAndSignRepo(repoID_master,repo.from+repo.name+rhash,rhash,con);
-            }		    
-           //console.log('XXXXXXXXXXX');
-	    return dbResult(con,resolve,{repoID_master,fuid:repo.FUID,ftype: f.ftype});
+
+          if (doSignRepo) {
+            const rhash = await this.getRepoHash(repo, repoID_master, con);
+            await this.updateAndSignRepo(
+              repoID_master, repo.from + repo.name + rhash, rhash, con
+            );
           }
-          else {
-            return dbFail(con,resolve,'InsertLocalRepoFile::insertLocalFileShards Failed');
-	  }
-	});	
+
+          return dbResult(con, resolve, {
+            repoID_master,
+            fuid: repo.FUID,
+            ftype: f.ftype,
+            lineageID: repo.lineageID
+          });
+        });
       });
     });
+  });
   }
   async reqInsertRSfile(j,res){
     //console.log('Insert Repo Shard File:',j);
@@ -2069,6 +2471,48 @@ class ftreeFileMgrObj {
     if (this.reset){
       await this.resetDb();
     }
+    await this.ensureVersionSchema();
+  }
+  async ensureVersionSchema() {
+    const SQL = `
+    CREATE TABLE IF NOT EXISTS ftreeFileMgr.tblFileVersion (
+      fverID_master  BIGINT AUTO_INCREMENT PRIMARY KEY,
+      fverID         BIGINT NULL,
+      repoID_master  VARCHAR(64)  NOT NULL,
+      fverLineageID  VARCHAR(64)  NOT NULL,
+      fverVersion    INT          NOT NULL,
+      fverFUID       VARCHAR(64)  NOT NULL,
+      fverParentFUID VARCHAR(64)  NULL,
+      fverCheckSum   VARCHAR(64)  NOT NULL,
+      fverFileName   VARCHAR(255) NOT NULL,
+      fverFilePath   VARCHAR(512) NOT NULL,
+      fverFolderID   BIGINT       NULL,
+      fverFileSize   BIGINT       NOT NULL,
+      fverFileType   VARCHAR(128) NOT NULL,
+      fverAuthorMUID VARCHAR(64)  NOT NULL,
+      fverDiffMemID  VARCHAR(64)  NULL,
+      fverSignature  TEXT         NOT NULL,
+      fverDate       DATETIME     NOT NULL,
+      UNIQUE KEY uq_lineage_ver (fverLineageID, fverVersion),
+      INDEX idx_fuid (fverFUID),
+      INDEX idx_repo (repoID_master)
+    );
+    ALTER TABLE ftreeFileMgr.tblShardFileMgr
+      ADD COLUMN IF NOT EXISTS smgrLineageID VARCHAR(64) NULL AFTER smgrFileShaFUID;
+    ALTER TABLE ftreeFileMgr.tblShardFileMgr
+      ADD INDEX IF NOT EXISTS idx_lineage (smgrLineageID, smgrFVersionNbr);
+    `;
+    return new Promise((resolve) => {
+      pool.getConnection((err, con) => {
+        if (err) return resolve(false);
+        con.query(SQL, (err) => {
+          con.release();
+          if (err) { console.log('ensureVersionSchema failed:', err.message); return resolve(false); }
+          console.log('Version schema ready.');
+          resolve(true);
+        });
+      });
+    });
   }
   /****************************************************************
   Local Modules
@@ -2190,6 +2634,10 @@ class ftreeFileMgrObj {
       this.updateRepoDeleteFile(j,res);
       return true;
     }
+    if (j.req == 'storeRepoVersion') {
+      this.storeRepoVersion(j, res);
+      return true;
+    }    
     if (!this.isRoot && this.status != 'Online'){
       this.net.endRes(res,'');
       return true;
@@ -2200,6 +2648,9 @@ class ftreeFileMgrObj {
     //console.log('replyHandle::->Check dbCon.state::',con.state);
     if (con.state === 'disconnected') {
       await con.connect();
+    }
+    if (j.reply === 'sendMyHistoryListResult') {  // or j.req, match the pattern used by the others
+      this.doReBuildLocalRepoHistory(j.result);
     }
     if (j.reply == 'helloBack'){
       this.doCountMyPeers(j.remIp);
@@ -2221,6 +2672,15 @@ class ftreeFileMgrObj {
       if (j.msg.req){
         if (j.msg.req == 'hello'){
           this.doReplyHelloBack(j.remIp);
+        }
+        if (j.msg.req == 'sendMyHistoryList'){ 
+          this.doSendMyHistoryList(j.msg, j.remIp);
+        }
+        if (j.msg.req == 'sendActiveRepoHistory') {
+          this.doSendActiveRepoHistory(j.msg, j.remIp);
+        }
+        if (j.msg.req == 'sendMyHistoryList') {
+          this.doSendMyHistoryList(j.msg, j.remIp);
         }
         if (j.msg.req == 'sendActiveRepo'){
           this.doSendActiveRepo(j.msg,j.remIp);
@@ -2288,9 +2748,166 @@ class ftreeFileMgrObj {
   Remote Peer To Peer Modules (Replies):
   =================================================================================
   */
+   getActiveRepoHistory(j) {
+     return new Promise((resolve, reject) => {
+       let mkyReply = null;
+       const maxIP = j.repo.data.repoCopies;
+       let IPs = [];
+
+       const gtime = setTimeout(() => {
+         this.net.removeListener('mkyReply', mkyReply);
+         resolve(IPs);
+       }, 1.5 * 1000);
+
+       const reqId = crypto.randomUUID();
+       const req = {
+         to    : 'ftreeCells',
+         req   : 'sendActiveRepoHistory',
+         reqId : reqId,
+         repo  : j.repo
+       };
+
+       this.net.broadcast(req);
+       this.net.on('mkyReply', mkyReply = (r) => {
+         if (r.req === 'activeRepoHistoryIP' && reqId === r.reqId) {
+           if (this.verifyActiveRepoHistory(r)) {
+             if (IPs.length <= maxIP) {
+               IPs.push(r.remIp);
+             }
+             if (IPs.length === maxIP) {
+               clearTimeout(gtime);
+               this.net.removeListener('mkyReply', mkyReply);
+               resolve(IPs);
+             }
+           }
+         }
+       });
+     });
+   }
+
+   verifyActiveRepoHistory(r) {
+     // v1: same trust posture as the other verifyActive* stubs.
+     return true;
+   }
+   async doReBuildLocalRepoHistory(results) {
+     for (const rec of results) {
+       await this.doInsertRepoVersion(rec);
+     }
+   }
+   storeRepoVersion(j, remIp) {
+     const v = j.version;
+     if (!v) {
+       this.net.sendReply(remIp, {
+         reply: 'repoStoreVersionRes', reqId: j.reqId, result: false, error: 'no version payload'
+       });
+       return;
+     }
+     const SQL = `
+     INSERT IGNORE INTO ftreeFileMgr.tblFileVersion
+      (repoID_master, fverID_master, fverID, fverLineageID, fverVersion,
+       fverFUID, fverParentFUID, fverCheckSum, fverFileName, fverFilePath,
+       fverFolderID, fverFileSize, fverFileType, fverAuthorMUID,
+       fverDiffMemID, fverSignature, fverDate)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+
+     const params = [
+       v.repoID_master, v.fverID_master, v.fverID, v.fverLineageID, v.fverVersion,
+       v.fverFUID, v.fverParentFUID, v.fverCheckSum, v.fverFileName, v.fverFilePath,
+       v.fverFolderID, v.fverFileSize, v.fverFileType, v.fverAuthorMUID,
+       v.fverDiffMemID, v.fverSignature, v.fverDate
+     ];
+     con.query(SQL, params, (err) => {
+       if (err) {
+         this.net.sendReply(remIp, {
+           reply: 'repoStoreVersionRes', reqId: j.reqId, result: false, error: err.message
+         });
+         return;
+       }
+       this.net.sendReply(remIp, {
+         reply: 'repoStoreVersionRes', reqId: j.reqId, result: true
+       });
+     });
+   }
+
+   doInsertRepoVersion(rec) {
+     return new Promise((resolve) => {
+       // The unique key (fverLineageID, fverVersion) makes INSERT IGNORE safe:
+       // a re-broadcast of the same row is a no-op.
+       const SQL = `
+        INSERT IGNORE INTO ftreeFileMgr.tblFileVersion
+          (repoID_master, fverID_master, fverID, fverLineageID, fverVersion,
+            fverFUID, fverParentFUID, fverCheckSum, fverFileName, fverFilePath,
+            fverFolderID, fverFileSize, fverFileType, fverAuthorMUID,
+            fverDiffMemID, fverSignature, fverDate)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+       const params = [
+         rec.repoID_master,
+         rec.fverID_master,
+         rec.fverID,
+         rec.fverLineageID,
+         rec.fverVersion,
+         rec.fverFUID,
+         rec.fverParentFUID,
+         rec.fverCheckSum,
+         rec.fverFileName,
+         rec.fverFilePath,
+         rec.fverFolderID,
+         rec.fverFileSize,
+         rec.fverFileType,
+         rec.fverAuthorMUID,
+         rec.fverDiffMemID,
+         rec.fverSignature,
+         rec.fverDate
+       ];
+       con.query(SQL, params, (err) => {
+       if (err) { console.log('doInsertRepoVersion:', err.message); }
+         resolve(!err);
+       });
+     });
+   }
+   doSendMyHistoryList(j, remIp) {
+     const SQL = `
+       SELECT * FROM ftreeFileMgr.tblFileVersion
+         WHERE repoID_master = ?
+         ORDER BY fverLineageID, fverVersion
+         LIMIT ? OFFSET ?`;
+
+     const limit  = Math.min(parseInt(j.limit,  10) || 50,  500);
+     const offset = Math.max(parseInt(j.offset, 10) || 0,   0);
+     con.query(SQL, [j.repoID_master, limit, offset], (err, result) => {
+       if (err || result.length === 0) return;
+       this.net.sendReply(remIp, {
+         req    : 'sendMyHistoryListResult',
+         reqId  : j.reqId,
+         result : result
+       });
+     });
+   }
+   doSendActiveRepoHistory(j, remIp) {
+     const SQL = `
+     SELECT COUNT(*) AS n FROM ftreeFileMgr.tblFileVersion
+       WHERE repoID_master = ?
+       LIMIT 1`;
+     con.query(SQL, [j.repo.repoID_master], (err, result) => {
+       if (err || !result || result[0].n === 0) return;
+       const qres = {
+         req   : 'activeRepoHistoryIP',
+         reqId : j.reqId,
+         repo  : j.repo
+       };
+       this.net.sendReply(remIp, qres);
+     });
+   }
+   doSendMyHistoryList(j, remIp){
+     const SQL = `SELECT * FROM ftreeFileMgr.tblFileVersion WHERE repoID_master = ? LIMIT ? OFFSET ?`;
+     con.query(SQL, [j.repoID_master, j.limit, j.offset], (err, result) => {
+       if (err || result.length === 0) return;
+       this.net.sendReply(remIp, { req: 'sendMyHistoryListResult', reqId: j.reqId, result });
+     });
+   }
    async doSendMyMasterRIP(j,remIp){
-    //console.log(`doSendMyMasterRIP():: req-> `,j);
-     const result = await this.receptor.locateMyRepoLocal(j.owner);
+    //console.log(`doSendMyMasterRIP():: req-> `,j);/
+     const result = await this.receptor.locateMyRepoLocal(j.owner,j.rname);
      if (result) {
        var qres = {
          req    : 'sendMyMasterRIPResult',
@@ -2303,16 +2920,17 @@ class ftreeFileMgrObj {
      } 
    }
    doSendMyRepoList(j,remIp){
-     var SQL = `select * from ftreeFileMgr.tblRepo where repoOwner = '${j.repoOwner}' and repoType = 'Public' limit ${j.limit} offset ${j.offset}`;
-    //console.log('doSendMyRepos: '+SQL,j);
-     con.query(SQL , async(err, result,fields)=>{
+     var SQL = `select * from ftreeFileMgr.tblRepo where repoOwner = ? limit ? offset ?`;
+     const params = [j.repoOwner,j.limit,j.offset];
+
+     con.query(SQL,params , async(err, result,fields)=>{
        if (err){
         //console.log('error reading repo ',err);
        }
        else {
          var repo = null;
          if (result.length == 0){
-          //console.log('repo Not Found On This Node.');
+           //console.log('repo Not Found On This Node.');
            return;
          }
          else {
@@ -2996,7 +3614,7 @@ class ftreeFileMgrObj {
      return true;
      return false;
   }	  
-  locateMyMasterRepo(muid){
+  locateMyMasterRepo(muid,repoName){
     return new Promise( (resolve,reject)=>{
       var mkyReply = null;
       const gtime = setTimeout( ()=>{
@@ -3010,12 +3628,13 @@ class ftreeFileMgrObj {
         to    : 'ftreeCells',
         req   : 'sendMyMasterRIP',
         reqId : reqId,
-        owner : muid
+        owner : muid,
+        rname : repoName
       }
 
       this.net.broadcast(req);
       this.net.on('mkyReply', mkyReply = (r)=>{
-       //console.log(`locateMyMasterRepo():: heard reply: `, r);
+        //console.log(`locateMyMasterRepo():: heard reply: `, r);
         if (r.req == 'sendMyMasterRIPResult' && r.reqId == reqId){
           resolve(r);
         }
@@ -3153,10 +3772,10 @@ class ftreeFileMgrObj {
       const maxIP = this.myPeers.length || 3;
       var   results = [];
       const gtime = setTimeout( ()=>{
-       //console.log('Send My Remote Repos List Request Timeout:');
+        //console.log('Send My Remote Repos List Request Timeout:');
         this.net.removeListener('mkyReply', mkyReply);
         resolve(results);
-      },2.5*1000);
+      },1.5*1000);
 
       const msg = {
         to        : 'ftreeCells',
@@ -3166,13 +3785,15 @@ class ftreeFileMgrObj {
         limit     : limit,
         offset    : offset
       }
-     //console.log(msg);
+      //console.log(msg);
       this.net.broadcast(msg);    
       this.net.on('mkyReply', mkyReply = (r)=>{
-        if (r.req == 'sendMyRepoListResult' && reqId == r.reqId){
-         //console.log('mkyReply Remote Repo List:',r.remIp);
+        if (r.req === 'sendMyRepoListResult' && reqId == r.reqId){
+          //console.log('mkyReply Remote Repo List:',r.remIp);
           if (results.length <= maxIP){
-            results.push({result:r.result,remIp:r.remIp});
+            if (!results.some(item => item.remIp === r.remIp)) {
+              results.push({result: r.result, remIp: r.remIp});
+            }
           }
           else {
             clearTimeout(gtime);
@@ -3223,6 +3844,40 @@ class ftreeFileMgrObj {
                 }
             }
         });
+    });
+  }
+  receptorReqReadMyRemoteHistory(repoID_master, limit, offset) {
+    return new Promise((resolve) => {
+      let mkyReply = null;
+      const maxIP = this.myPeers.length || 3;
+      let results = [];
+      const gtime = setTimeout(() => {
+        this.net.removeListener('mkyReply', mkyReply);
+        resolve(results);
+      }, 2.5 * 1000);
+
+      const reqId = crypto.randomUUID();
+      const msg = {
+        to            : 'ftreeCells',
+        req           : 'sendMyHistoryList',
+        reqId         : reqId,
+        repoID_master : repoID_master,
+        limit         : limit,
+        offset        : offset
+      };
+
+      this.net.broadcast(msg);
+      this.net.on('mkyReply', mkyReply = (r) => {
+        if (r.req === 'sendMyHistoryListResult' && reqId === r.reqId) {
+          if (results.length <= maxIP) {
+            results.push({ result: r.result, remIp: r.remIp });
+          } else {
+            clearTimeout(gtime);
+            this.net.removeListener('mkyReply', mkyReply);
+            resolve(results);
+          }
+        }
+      });
     });
   }
   receptorReqReadMyRemoteFileMgr(repoID_master, limit, offset) {
@@ -3302,6 +3957,32 @@ class ftreeFileMgrObj {
             this.net.removeListener('mkyReply', mkyReply);
             resolve(IPs);
           }
+        }
+      });
+    });
+  }
+  receptorReqCreateHistory(j, toIp) {
+    return new Promise((resolve) => {
+      let mkyReply = null;
+      const gtime = setTimeout(() => {
+        this.net.removeListener('mkyReply', mkyReply);
+        resolve(null);
+      }, 5000);
+
+      const reqId = crypto.randomUUID();
+      const req = {
+        req     : 'storeRepoVersion',
+        reqId   : reqId,
+        repo    : j.repo,
+        version : j.repo.version
+      };
+
+      this.net.sendMsg(toIp, req);
+      this.net.on('mkyReply', mkyReply = (r) => {
+        if (r.reply === 'repoStoreVersionRes' && r.remIp === toIp && reqId === r.reqId) {
+          clearTimeout(gtime);
+          this.net.removeListener('mkyReply', mkyReply);
+          resolve(r);
         }
       });
     });

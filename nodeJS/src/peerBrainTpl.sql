@@ -22,19 +22,32 @@
 DROP TABLE IF EXISTS `peerMemCells`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!40101 SET character_set_client = utf8 */;
-CREATE TABLE `peerMemCells` (
-  `pcelID` bigint(20) NOT NULL AUTO_INCREMENT,
-  `pcelAddress` varchar(64) DEFAULT NULL,
-  `pcelLastStatus` varchar(20) DEFAULT NULL,
-  `pcelLastMsg` datetime DEFAULT NULL,
-  `pcelPubKey` varchar(145) DEFAULT NULL,
-  `pcelOwnMUID` varchar(84) DEFAULT NULL,
-  PRIMARY KEY (`pcelID`),
-  UNIQUE KEY `pcelID_UNIQUE` (`pcelID`),
-  KEY `ndxPcelAddress` (`pcelAddress`),
-  KEY `ndxPcelLastStatus` (`pcelLastStatus`),
-  KEY `ndxPcelLastMsg` (`pcelLastMsg`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE `peerMemoryCell` (
+  `pmcID` bigint(20) NOT NULL AUTO_INCREMENT,
+  `pmcMownerID` varchar(84) DEFAULT NULL,
+  `pmcMemObjID` varchar(84) DEFAULT NULL,
+  `pmcIsPrivate` tinyint(1) DEFAULT NULL,
+  `pmcMemWord` varchar(145) DEFAULT NULL,
+  `pmcWordSequence` int(11) DEFAULT NULL,
+  `pmcMemObjNWords` int(11) DEFAULT NULL,
+  `pmcMemObjType` varchar(45) DEFAULT NULL,
+  `pmcMemTWeight` int(11) DEFAULT NULL,
+  `pmcMemTime` datetime DEFAULT NULL,
+  `pmcCityID` bigint(20) DEFAULT NULL,
+  `pmcWordCount` int(11) DEFAULT NULL,
+  `pmcWordWeight` int(11) DEFAULT 1,
+  PRIMARY KEY (`pmcID`),
+  KEY `ndxPmcOwnerID` (`pmcMownerID`),
+  KEY `ndxPmcMemObjID` (`pmcMemObjID`),
+  KEY `ndxPmcWord` (`pmcMemWord`),
+  KEY `ndxPmcWordSeqID` (`pmcWordSequence`),
+  KEY `ndxPmcMemObjType` (`pmcMemObjType`),
+  KEY `ndxPmcMemTime` (`pmcMemTime`),
+  KEY `ndxPmcCityID` (`pmcCityID`),
+  KEY `ndxPmcWordCount` (`pmcWordCount`),
+  KEY `ndxPmcWordWeight` (`pmcWordWeight`),
+  KEY `ndxPmcIsPrivate` (`pmcIsPrivate`)
+) ENGINE=InnoDB AUTO_INCREMENT=18636 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci 
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --

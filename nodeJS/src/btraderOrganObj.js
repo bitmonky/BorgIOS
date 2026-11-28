@@ -4,6 +4,8 @@
  */
 
 const PtreeReceptor = require('./ptreeReceptorObj');
+const {MkyWebConsole}     = require('./networkWebConsole.js');
+
 const db = require('./btraderDB');
 const crypto = require('crypto');
 
@@ -173,6 +175,7 @@ class BTraderOrganObj {
     this.isRoot    = null;
     this.status    = 'starting';
     this.net       = peerTree;
+    this.wcon      = new MkyWebConsole(this.net,null,this, process.title);
 
     this.net.DStream.attachCell(this);
 
@@ -180,7 +183,7 @@ class BTraderOrganObj {
     this.db        = db.getConnection();
     this.ordBookStatus = 'startup';
     this.ordBookStart();
-    setTimeout(()=> {this.testSendFile();},10*1000);
+    //setTimeout(()=> {this.testSendFile();},10*1000);
     // GET ORDER BOOK
     this.loadOrderBookFromSQL();
   }
@@ -241,8 +244,14 @@ class BTraderOrganObj {
   // ---------------------------------------------------------
   async handleBCast(j) {
     let remIp = j.remIp;
- 
-    switch (j.req) {
+    console.log('handleBCast():: j',j);
+    switch (j.msg.req) {
+      case 'sendNodeList':
+        return this.doPow(j.msg,j.remIp);
+      
+      case 'stopNodeGenIP':
+        return this.doPowStop(j.remIp);
+
       case 'placeBuyOrder':
         return await this.handlePlaceBuy(remIp, j);
 
@@ -279,6 +288,7 @@ class BTraderOrganObj {
     }
   }
   async testSendFile(){
+    return;
     console.log(`testSendFile():: start`);
     if (this.net.rnet.myIp !== '23.92.26.62'){
       return;
@@ -755,6 +765,61 @@ class BTraderOrganObj {
 
     console.log(`applyMatchResultsLocal() updated order book`, this.buys, this.sells);
   }
+  receptorReqNodeList(j,excludeIps=[],ncopies=3){
+    console.log('Send Node List: j,excludeIps=[],ncopies',j,excludeIps=[],ncopies);
+    return new Promise( (resolve,reject)=>{
+      var mkyReply = null;
+      const maxIP = ncopies;
+      var   IPs = [];
+      const gtime = setTimeout( ()=>{
+        console.log('Send Node List Request Timeout:');
+        this.net.removeListener('mkyReply', mkyReply);
+        resolve(IPs);
+      },7*1000);
+      const reqId = crypto.randomUUID();
+      var req = {
+        req    : 'sendNodeList',
+        reqId  : reqId,
+        nodes  : maxIP,
+        xnodes : excludeIps,
+        work   : crypto.randomBytes(20).toString('hex')
+      }
+
+      this.net.broadcast(req);
+      this.net.on('mkyReply', mkyReply = (r)=>{
+        if (r.req === 'pNodeListGenIP' && r.reqId === reqId) {
+          console.log('mkyReply NodeGen is:',r);
+          if (IPs.length < maxIP  && !IPs.includes(r.remIp)) {
+            IPs.push(r.remIp);
+          }
+          else {
+            this.receptorReqStopIPGen(req.work);
+            clearTimeout(gtime);
+            this.net.removeListener('mkyReply', mkyReply);
+            resolve(IPs);
+          }
+        }
+      });
+    });
+  }
+  receptorReqStopIPGen(work){
+    var req = {
+      req : 'stopNodeGenIP',
+      work  : work
+    }
+    this.net.broadcast(req);
+  }
+  doPowStop(remIp){
+    console.log(`doPowStop():: `,remIp);
+    this.net.gpow.doStop(remIp);
+  }
+  doPow(j,remIp){
+    console.log(`doPow():: `,remIp);
+    if (j.xnodes.includes(this.net.nIp)){
+      return;
+    }
+    this.net.gpow.doPow(2,j.work,remIp,j.reqId);
+  }
 }
 
 // ---------------------------------------------------------
@@ -763,7 +828,7 @@ class BTraderOrganObj {
 class BTraderReceptor extends PtreeReceptor {
   constructor(peerTree, port) {
     super(peerTree, port);
-    this.organism = peerTree;
+    this.peer = peerTree;
   }
 
   async handleReq(j, res) {
@@ -788,7 +853,7 @@ class BTraderReceptor extends PtreeReceptor {
   }
 
   handleBuy(data, res) {
-    this.organism.doHandlePlaceBuy({
+    this.peer.doHandlePlaceBuy({
       req: 'placeBuyOrder',
       data
     });
@@ -798,7 +863,7 @@ class BTraderReceptor extends PtreeReceptor {
   }
 
   handleSell(data, res) {
-    this.organism.doHandlePlaceSell({
+    this.peer.doHandlePlaceSell({
       req: 'placeSellOrder',
       data
     });
@@ -808,7 +873,7 @@ class BTraderReceptor extends PtreeReceptor {
   }
 
   handleMatch(res) {
-    this.organism.matchNow();
+    this.peer.matchNow();
 
     res.writeHead(200);
     res.end(JSON.stringify({ ok: true,msg : 'matching complete' }));

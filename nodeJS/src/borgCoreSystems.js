@@ -17,7 +17,7 @@ class BorgCoreSystems {
       const exists = this.coreApps.some(app => app.src === fnameCell);
 
       if (exists) {
-        console.log(`App with src '${fnameCell}' already exists. Skipping.`);
+        //console.log(`App with src '${fnameCell}' already exists. Skipping.`);
         return;
       }
 

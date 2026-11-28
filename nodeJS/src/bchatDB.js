@@ -1,6 +1,10 @@
 const fs = require('fs');
 const mysql = require('mysql2');
 
+let heartbeatInterval = null;
+let heartbeatFailures = 0;
+const MAX_HEARTBEAT_FAILURES = 1;
+
 let dba = null;
 
 // Load DB config
@@ -16,44 +20,95 @@ try {
   console.log('Error parsing `bchatdbconf` file');
 }
 
-let con = createConnection();
-
-function createConnection() {
-  const connection = mysql.createConnection({
-    host: "127.0.0.1",
-    user: dba.user,
-    password: dba.pass,
-    database: "bchat",
-    dateStrings: "date",
-    multipleStatements: true,
-    supportBigNumbers: true
-  });
-
-  connection.connect((err) => {
-    if (err) {
-      console.error('Error connecting to BTrader database:', err);
-      setTimeout(createConnection, 2000); // Retry
-    } else {
-      console.log('Connected to bchat database');
+class BChatDB {
+  constructor(net) {
+    this.net = net;
+  }
+  async init(){
+    const doTry = await createConnectionBC(this);
+    console.log(`BChatDB.Init`,doTry);
+    return this.conBC;
+  }
+  startHeartbeat(connection) {
+    console.log(`💔 Heartbeat Pulse`);
+    if (heartbeatInterval) {
+      clearInterval(heartbeatInterval);
     }
-  });
-
-  connection.on('error', (err) => {
-    console.error('BORG:BTrader MySQL Error:', err);
-
-    if (err.code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
-        err.code === 'ECONNRESET') {
-
-      console.log('Reconnecting after fatal error...');
+  
+    heartbeatInterval = setInterval(() => {
+      if (!connection || !connection.threadId) {
+        console.log('⚠️HeartBeat: No connection ');
+        //clearInterval(heartbeatInterval);
+        return;
+      }
+     
+      // Use ping or simple query
+      connection.query('SELECT 1', async (err) => {
+        if (err) {
+          heartbeatFailures++;
+          console.log(`💔 Heartbeat failed (${heartbeatFailures}/${MAX_HEARTBEAT_FAILURES}):`, err.code);
+        
+          if (heartbeatFailures >= MAX_HEARTBEAT_FAILURES) {
+            console.log('🔄 Multiple failures - reconnecting...');
+            //clearInterval(heartbeatInterval);
+            await createConnectionBC(this);
+          }
+        }
+        else {
+          heartbeatFailures = 0;
+          //console.log('💓 Heartbeat OK');
+        }
+      });
+    }, 3000); // Every 3 seconds
+  }
+}
+let connection = null;
+function createConnectionBC(dbm) {
+  return new Promise((resolve) => {
+    if (connection) {
+      console.log(`createConnectionBC():: destroy old con`);
       connection.destroy();
-      con = createConnection(); // Reconnect
+      connection = null;
     }
-  });
+    connection = mysql.createConnection({
+      host: "127.0.0.1",
+      user: dba.user,
+      password: dba.pass,
+      database: "bchat",
+      dateStrings: "date",
+      multipleStatements: true,
+      supportBigNumbers: true
+    });
 
-  return connection;
+    const lsConnect = connection.connect((err) => {
+      if (err) {
+        console.error('Error connecting to bchat database:', err);
+      } else {
+        console.log('Connected to bchat database');
+        dbm.conBC  = connection;
+        dbm.net.db = dbm.conBC;
+        resolve(true);
+        dbm.startHeartbeat(connection);
+      }
+    });
+    lsOnDBer = connection.on('error', (err) => {
+      console.error('BORG:bchatDB MySQL Error:', err);
+
+      if (err.fatal || 
+          err.code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
+          err.code === 'ECONNRESET') {
+
+        console.log('Reconnecting after fatal error...');
+        try {
+          connection.destroy();
+        } catch (e) {
+           console.log(`connection.destroy():: failed`,e);
+           process.exit(1);
+        }
+      }
+    });
+  });
 }
 
-module.exports = {
-  getConnection: () => con
-};
+module.exports.BChatDB = BChatDB;
 

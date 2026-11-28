@@ -29,6 +29,7 @@ addslashes  = require ('./addslashes');
 
 const algorithm = 'aes256';
 const MKYC_portDeepSeek = 13581;
+const BORG_INF_IP = 'antsrv.bitmonky.com';
 
 function encrypt(buffer,pword){
   pword = pword.substr(0,31);
@@ -305,7 +306,7 @@ class borgAgentCellReceptor{
 
       // Define request options
       const options = {
-        hostname: 'antsrv.bitmonky.com', 
+        hostname: BORG_INF_IP, 
         port: MKYC_portDeepSeek,
         path: '/netREQ',
         method: 'POST',
@@ -313,6 +314,7 @@ class borgAgentCellReceptor{
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(data, 'utf8'),
         },
+        rejectUnauthorized: false,
       };
       var rot      = `\n\nReasoning:\n\n`;
       var finA     = `\n\nFinal Answer:\n\n`;
@@ -579,7 +581,7 @@ class borgAgentCellReceptor{
       };
 
       const data = `${encodeURIComponent(JSON.stringify(msg))}`;
-      const pUrl = `https://antsrv.bitmonky.com:${MKYC_portDeepSeek}/netREQ`;
+      const pUrl = `https://${BORG_INF_IP}:${MKYC_portDeepSeek}/netREQ`;
       try {
         const response = await axios.post(pUrl, data, {
           headers: {

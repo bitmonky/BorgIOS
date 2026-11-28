@@ -247,16 +247,13 @@ class mailTreeCellReceptor{
                 return;
               }
      
-               console.log(`Heard j.msg`,j);
-               j.msg.sig = {
-                  ownMUID   : j.borgToken.Address, 
-                  token     : j.borgToken.sesTok,
-                  pubKey    : j.borgToken.pubKey,
-                  signature : j.borgToken.sesSig
-                }
+              j.msg.sig = {
+                ownMUID   : j.borgToken.Address, 
+                token     : j.borgToken.sesTok,
+                pubKey    : j.borgToken.pubKey,
+                signature : j.borgToken.sesSig
+              }
               
-              console.log(`Heard j.msg`,j.msg);
-
 	      res.setHeader('Content-Type', 'application/json');
               res.writeHead(200);
               if (j.msg.req == 'findUsers'){
@@ -426,11 +423,15 @@ class mailTreeCellReceptor{
   async reqRegisterInBox(j,res){
     console.log(`reqRegisterInBox():: heard j`,j);
     j.ownMUID  = j.sig.ownMUID;
-    let maxIPs = j.nCopies || 3;
+    let maxIPs = j.nCopies ?? 3;
     j.nCopies  = maxIPs;
 
     let regIPs = await this.peer.receptorReqInBoxKeyIPs(j);
-    console.log(`reqRegisterInBox():: registeredIPs`,regIPs);
+    if (regIPs.length > maxIPs) {
+      maxIPs    = regIPs.length;
+      j.nCopies = maxIPs;
+    }
+    console.log(`reqRegisterInBox():: registeredIPs`,maxIPs,regIPs);
     if (regIPs.length === 0){
       regIPs = await this.peer.receptorReqNodeList(j);
       if (regIPs.length == 0){
@@ -439,7 +440,7 @@ class mailTreeCellReceptor{
         return;
       }
     }
-    if (regIPs < maxIPs){
+    if (regIPs.length < maxIPs){
       let IPs = await this.peer.receptorReqNodeList(j,regIps);
       IPs.forEach((ip) => { regIPs.push(ip);});
     }

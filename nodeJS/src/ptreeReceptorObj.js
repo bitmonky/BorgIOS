@@ -11,6 +11,7 @@ class PtreeReceptorObj {
     this.secureReceptor = secure;
     this.allow          = ["127.0.0.1"];
     this.endPoints      = [];
+    this.nWatch         = 3;
 
     this.readConfigFile();
     setTimeout(() =>{ this.watchEndPoints();},15*1000);
@@ -130,14 +131,19 @@ class PtreeReceptorObj {
       // Store them
       this.endPoints = [...IPs];
 
-     //console.log(`watchEndPoints():: updated endpoints:`, this.endPoints);
+      console.log(`watchEndPoints():: updated endpoints:`,maxIPs,this.peer.net.rnet.r.lnode,j, this.endPoints);
 
     } catch (err) {
       console.error("watchEndPoints() error:", err);
     }
 
     // Schedule next update
-    setTimeout(() => this.watchEndPoints(),this.peer.net.endPointWatchTimer);
+    console.log(`watchEndPoints():: this.peer.net.endPointWatchTimer:`,this.peer.net.endPointWatchTimer);
+    setTimeout(() => {
+      console.log(`watchEndPoints():: this.peer.net.endPointWatchTimer:`,this.peer.net.endPointWatchTimer);
+      this.watchEndPoints();
+    },this.peer.net.endPointWatchTimer);
+     
   }
   selectEndPoints(j, res) {
     if (!this.endPoints || this.endPoints.length === 0) {

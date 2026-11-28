@@ -5,6 +5,7 @@ const {BorgCoreSystems}   = require('./borgCoreSystems.js');
 const {BorgRepoStreamMgr} = require('./borgRepoStreamMgr.js');
 const {BorgIOSptreeAPI}   = require("./borgIOSptreeAPI.js");
 const {BorgIOSmemoryMgr}  = require('./borgIOSmemoryMgr.js');
+const {BorgTestEnvMgr}    = require('./borgTestEnvMgr.js');
 
 const fs     = require('fs');
 const fsp    = require('fs').promises;
@@ -16,8 +17,8 @@ const STATE_DIR = '/peerTree/keys/';
 const STATE_FILE = path.join(STATE_DIR, 'current.borgstate');
 const SHUTDOWN_CODE_FILE = path.join(STATE_DIR, '.shutdown.code');
 
-const BORG_masterRepo = 'BorgIOS.net';
-const BORG_appPath    = 'src'; 
+const BORG_masterRepo = 'BorgIOS';
+const BORG_appPath    = '/'; 
 
 const algorithm = 'aes256';
 const MKYC_portDeepSeek = 13581;
@@ -85,6 +86,7 @@ class BorgAgentBrain {
     this.DStream       = new BorgRepoStreamMgr(receptor.peer.net);
     this.PTree         = new BorgIOSptreeAPI(receptor.peer.net);
     this.MemMgr        = new BorgIOSmemoryMgr(receptor.peer.net,this);
+    this.TestEnv       = new BorgTestEnvMgr(receptor.peer.net, this);
 
     this.maxLines      = 100;
     this.maxMemReq     = 8;
@@ -93,7 +95,7 @@ class BorgAgentBrain {
     this.CHATMax       = 20;
     this.SHORTMMax     = 20;
     this.nActions      = 0;
-    this.maxActions    = 10;            // maximum calls to LLM api per session;
+    this.maxActions    = 3;             // maximum calls to LLM api per session;
     this.delayTime     = 1;             // Time in seconds
     this.stateRestored = false;
     this.protocol      = null;
@@ -701,6 +703,23 @@ class BorgAgentBrain {
       case 'endSession':
         console.log('EndSession Requested');
         break;
+      case 'createTestEnv':
+      case 'listTestFiles':
+      case 'writeTestFile':
+      case 'deleteTestFile':
+      case 'buildTestEnv':
+      case 'startTestEnv':
+      case 'stopTestEnv':
+      case 'readTestLog':
+      case 'execInNode':
+      case 'runNetworkProbe':
+      case 'listTestEnvs':
+      case 'envStatus':
+      case 'tearDownTestEnv': {
+        const handled = await this.TestEnv.handleBorgResponse(req);
+        if (!handled) this.respondEr('API error - Test env request failed', req);
+        break;
+      }
       default:
         const res = await this.csys.handleBorgResponse(req);
         if (!res){
@@ -1708,6 +1727,7 @@ class BorgAgentBrain {
 
     if (this.agentSpecialty == 'Core Systems Engineer'){
       tempStr += this.csys.getCoreSysProtocols();
+      //tempStr += this.TestEnv.getTestEnvProtocols();
     }
     tempStr += "\n\nEnd of Mnemosyne Protocol Section:\n";
     if (isChat){
@@ -1762,6 +1782,7 @@ class BorgAgentBrain {
         SHORTM: state.SHORTM
     });
     state.meta.hash = crypto.createHash('sha3-256').update(stateJson).digest('hex');
+    try { this.TestEnv.reapOnShutdown(); } catch (_) {}
 
     // 4. Atomic write sequence
     const tempStateFile = path.join(STATE_DIR, `state_${Date.now()}`);

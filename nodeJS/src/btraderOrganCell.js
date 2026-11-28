@@ -12,9 +12,9 @@ const options = {
 
 // Borg cell configuration
 const borg = {
-  netPort: 11396,     // PeerTree network port
-  recpPort: 11397,    // HTTP receptor port
-  monPort: 11398,     // PeerTree monitor port
+  netPort: 11400,     // PeerTree network port
+  recpPort: 11401,    // HTTP receptor port
+  monPort: 11402,     // PeerTree monitor port
   maxChildren: 3,     // PeerTree branching factor
   netName: process.title
 };

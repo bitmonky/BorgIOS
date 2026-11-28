@@ -28,9 +28,9 @@ const {BorgInferenceObj,BorgInferenceReceptor} = require('./borgInferenceObj.js'
     reset = true;
   }
   const borg = {
-    netPort  : 11400,
-    recpPort : 11401,
-    monPort  : 11402,
+    netPort  : 11410,
+    recpPort : 11411,
+    monPort  : 11412,
     maxChildren : 25,
     netName  : process.title
   }

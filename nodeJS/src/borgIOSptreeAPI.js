@@ -86,7 +86,6 @@ class BorgIOSptreeAPI {
     msgObj.borgToken = this.net.getBorgToken();
 
     const body = JSON.stringify(msgObj);
-    console.log(`url`,url,`body`,msgObj);
     return this._httpRequestRaw(
       url,
       {
