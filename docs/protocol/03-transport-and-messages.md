@@ -12,6 +12,12 @@ All references are to `nodeJS/src/` at commit `288a8db`. Numbers are collected i
 (README: "Self-signed TLS" [README.md:175]). A client MUST therefore be able to connect to
 a server whose certificate does not chain to a public CA. [peerTree.js:5647] [README.md:175]
 
+**TR-2a** A node MUST NOT use a peer's certificate to identify it, and a client MUST accept
+any certificate (see TR-2). The network does not use DNS. A peer is identified only by its
+public IPv4 address and its public-key address (see 02). A node MUST accept traffic only
+from addresses that belong to its current tree id, and a joining address MUST be on the
+network's admission list (MB-16).
+
 **TR-3** Each cell type has a fixed `netPort`, `recpPort` and `monPort`
 (see 08). A node MUST listen for node-to-node traffic on its cell's `netPort`, and a
 sender MUST address a peer at `https://<external IPv4>:<netPort>`. The `=><int>` suffix of
