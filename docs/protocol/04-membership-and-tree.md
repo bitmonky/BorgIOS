@@ -84,6 +84,7 @@ Sources: [peerTree.js:748] [peerTree.js:2237] [peerTree.js:2245] [peerTree.js:23
 then begins at `startup` with a new random `ptreeId`. An implementation MAY restart
 in-process provided it resets all routing state and waits the same random delay.
 [peerTree.js:6288-6303] [peerTree.js:764]
+
 ## 3. Discovery and join
 
 ### 3.1 Contact list
