@@ -279,6 +279,10 @@ holds the key, and the bytes held by storage nodes for such a shard are the tran
 bytes, not the bytes that hash to `hash`. The cipher itself is not specified in this
 document; see 09.
 
+**SH-26a** Shard bytes are opaque to the network. A client that needs confidentiality MUST
+encrypt its data before submitting it and decrypt it after retrieval. A node MUST NOT
+depend on the content of a shard.
+
 ## 9. What a storage node must hold
 
 **SH-28** For each stored shard a node MUST be able to answer, from its own state:
@@ -344,6 +348,11 @@ removes the stored bytes when this was the last record for `hash`, and replies
 **SH-33** The `delAuth` member, when used, is the owner's signature over `hashID`
 (`sign(hashID)`), the same value as the record's `sig` (see ID-5).
 [borgIOSptreeAPI.js:614-624] [shardTreeObj.js:1016-1029]
+
+**SH-33a** The node that receives a store request from a client MAY be a node that does not
+store the data. It submits the request to other nodes, selected by the proof-of-work
+placement in section 4, and a client MUST NOT assume that the node it contacted holds a
+copy.
 
 ## 12. Copies
 
