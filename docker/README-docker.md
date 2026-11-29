@@ -197,8 +197,10 @@ the `wg` profile the shim makes one TCP connection to 8.8.8.8:53 through the tun
 
 Things that stay as upstream designed them:
 
-* `peerTree.js` sets `NODE_TLS_REJECT_UNAUTHORIZED=0` and nodes use self-signed certificates, so peers are
-  not authenticated at the transport level.
+* `peerTree.js` sets `NODE_TLS_REJECT_UNAUTHORIZED=0` and nodes use self-signed certificates. Certificates
+  do not identify a peer: a peer is identified by its public IPv4 address and public-key address, only
+  addresses in the tree talk to each other, and a joining address must be on the root's whitelist (protocol
+  specification, TR-2a).
 * The node identity key (`keys/peerTreeNet.key`) and TLS key are plain files on the node's volume.
 * The cronoTree receptor (13397) accepts requests without a token and logs "Receptor Security Mode is OFF".
   It is reachable only inside the project network.
