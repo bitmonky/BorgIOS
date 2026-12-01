@@ -17,11 +17,13 @@ CREATE TABLE IF NOT EXISTS borg_replay_log (
   replayKey VARCHAR(200) NOT NULL,
   tokTime BIGINT NOT NULL,
   borgHUID VARCHAR(100) NOT NULL,
+  peerMUID VARCHAR(100) NULL,         -- cell that served the access
   service VARCHAR(100),
   request VARCHAR(100),
   borgToken TEXT NOT NULL,            -- full JSON borgToken
   borgTokenSig VARCHAR(200) NOT NULL, -- j.sesSig
   signedPayload TEXT NOT NULL,        -- j.sesTok
+  logTime BIGINT NULL,                -- cell clock when logged
 
   createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
