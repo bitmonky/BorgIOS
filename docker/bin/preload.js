@@ -31,13 +31,37 @@ if (fwd) {
     c.on('close', kill); u.on('close', kill);
     c.pipe(u); u.pipe(c);
   });
-  srv.on('error', function (e) {
-    console.error('[borgios-docker] DB forwarder failed: ' + e.message);
+  // Two cells can share one network namespace (wg profile: node-wg and node-wg-time share wg-gw), and
+  // then only one process can own 127.0.0.1:3306. When the port is taken and answers, the other
+  // process is a forwarder to the same database: share it, and take over if it goes away.
+  // BORG_TEST_DB_LISTEN_PORT exists for tests/preload-forward.test.js only.
+  const listenPort = Number(env.BORG_TEST_DB_LISTEN_PORT || 3306);
+  let shared = false, retry = null;
+  const fatal = function (msg) {
+    console.error('[borgios-docker] DB forwarder failed: ' + msg);
     process.exit(1);
+  };
+  srv.on('listening', function () {
+    if (retry) { clearInterval(retry); retry = null; }
+    console.log('[borgios-docker] DB forwarder 127.0.0.1:' + listenPort + ' -> ' + host + ':' + port + (shared ? ' (took over from another process)' : ''));
+    shared = false;
   });
-  srv.listen(3306, '127.0.0.1', function () {
-    console.log('[borgios-docker] DB forwarder 127.0.0.1:3306 -> ' + host + ':' + port);
+  srv.on('error', function (e) {
+    if (e.code !== 'EADDRINUSE') return fatal(e.message);
+    if (shared) return;                      // a retry found the port still taken
+    const p = net.connect(listenPort, '127.0.0.1');
+    p.setTimeout(2000);
+    p.on('connect', function () {
+      p.destroy();
+      shared = true;
+      console.log('[borgios-docker] 127.0.0.1:' + listenPort + ' is already served by another process in this network namespace; sharing it, will take over if it stops');
+      retry = setInterval(function () { srv.listen(listenPort, '127.0.0.1'); }, 3000);
+      retry.unref();
+    });
+    p.on('timeout', function () { p.destroy(); fatal(e.message + ' (and nothing answers there)'); });
+    p.on('error', function () { fatal(e.message + ' (and nothing answers there)'); });
   });
+  srv.listen(listenPort, '127.0.0.1');
 }
 
 const skew = Number(env.BORG_TEST_CLOCK_SKEW_MS || 0);
