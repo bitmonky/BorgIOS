@@ -1,5 +1,7 @@
 'use strict';
-// Loaded with `node --require` before the cell. Two jobs, neither edits upstream code.
+// Loaded with `node --require` before the cell. None of it edits upstream code. Besides the two jobs
+// below it installs the connection guard for the receptor and console ports (bin/guard.js, see
+// README-docker.md "Security model") and the optional diagnostics further down.
 //
 // 1. DB forwarder. shellFarmerDB.js hardcodes host "127.0.0.1" and port 3306 (no
 //    config). The database is a separate container, so listen on
@@ -47,6 +49,36 @@ if (skew !== 0) {
   const realNow = Date.now;
   Date.now = function () { return realNow.call(Date) + skew; };
   console.log('[borgios-docker] TEST: raw clock skewed by ' + skew + ' ms');
+}
+
+// 2b. PeerTreeNet hook. peerTree.js is wrapped once as it is loaded (a subclass that calls every
+//     function in netHooks with the new instance); no upstream file is edited. Used by the
+//     connection guard (reads the live peer table) and the join watchdog (wg mode).
+const netHooks = [];
+{
+  const Module = require('module');
+  const origLoad = Module._load;
+  Module._load = function (request) {
+    const m = origLoad.apply(this, arguments);
+    if (m && m.PeerTreeNet && !m.__borgWrapped && /(^|[\\/])peerTree(\.js)?$/.test(request)) {
+      m.__borgWrapped = true;
+      const Base = m.PeerTreeNet;
+      m.PeerTreeNet = class extends Base {
+        constructor() {
+          super(...arguments);
+          netHooks.forEach(function (f) { try { f(this); } catch (e) { console.error('[borgios-docker] net hook failed: ' + e.message); } }, this);
+        }
+      };
+    }
+    return m;
+  };
+}
+
+// 2c. Connection guard for the receptor and console ports (bin/guard.js, README-docker.md
+//     "Security model"). Always on; the only switches are BORG_ALLOW_EXTRA and BORG_RECEPTOR_PUBLIC.
+{
+  const g = require('./guard.js').start(env);
+  netHooks.push(g.attachNet);
 }
 
 // 3. wg mode only: the features below (trace, join watchdog) apply to nodes that join
@@ -128,35 +160,21 @@ if (viaTunnel && env.BORG_TRACE_PEERS === '1') {
 //    State is read from the PeerTreeNet object itself: peerTree.js is wrapped as it is
 //    loaded (a subclass that records the instance); no upstream file is edited.
 if (viaTunnel) {
-  const Module = require('module');
-  const origLoad = Module._load;
   const grace = Number(env.BORG_JOIN_GRACE_S || 90) * 1000;
-  Module._load = function (request) {
-    const m = origLoad.apply(this, arguments);
-    if (m && m.PeerTreeNet && !m.__borgWrapped && /(^|[\\/])peerTree(\.js)?$/.test(request)) {
-      m.__borgWrapped = true;
-      const Base = m.PeerTreeNet;
-      m.PeerTreeNet = class extends Base {
-        constructor() {
-          super(...arguments);
-          const t0 = Date.now();
-          let everOnline = false, last = null;
-          const self = this;
-          setInterval(function () {
-            const st = self.rnet && self.rnet.status;
-            if (st !== last) { console.log('[borgios-docker] tree status: ' + st + ', advertised address: ' + (self.rnet && self.rnet.myIp)); last = st; }
-            if (st === 'online') everOnline = true;
-            if (!everOnline && st === 'root' && Date.now() - t0 > grace) {
-              console.error('[borgios-docker] still a root of its own tree after ' + (grace / 1000) + ' s: the join did not happen ' +
-                            '(not whitelisted by the remote root, or no listed node answered). Exiting instead of running as a lone root.');
-              process.exit(75);
-            }
-          }, 5000).unref();
-        }
-      };
-    }
-    return m;
-  };
+  netHooks.push(function (self) {
+    const t0 = Date.now();
+    let everOnline = false, last = null;
+    setInterval(function () {
+      const st = self.rnet && self.rnet.status;
+      if (st !== last) { console.log('[borgios-docker] tree status: ' + st + ', advertised address: ' + (self.rnet && self.rnet.myIp)); last = st; }
+      if (st === 'online') everOnline = true;
+      if (!everOnline && st === 'root' && Date.now() - t0 > grace) {
+        console.error('[borgios-docker] still a root of its own tree after ' + (grace / 1000) + ' s: the join did not happen ' +
+                      '(not whitelisted by the remote root, or no listed node answered). Exiting instead of running as a lone root.');
+        process.exit(75);
+      }
+    }, 5000).unref();
+  });
 }
 
 // 5. Shard store cap (BORG_STORE_CAP_GB, default 5, any mode that mounts a store at

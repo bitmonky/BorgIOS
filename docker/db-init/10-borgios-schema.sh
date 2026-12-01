@@ -50,8 +50,9 @@ mysql_note "BorgIOS: borg_replay_log.peerMUID added"
 _wl_sql=""
 _old_ifs="$IFS"; IFS=','
 for _ip in ${BORG_WHITELIST_IPS:-}; do
+  # BORG_TESTNET_PREFIX (default 198.51.100.) is only changed by the end-to-end guard test.
   case "$_ip" in
-    198.51.100.[0-9]|198.51.100.[0-9][0-9]|198.51.100.[0-9][0-9][0-9])
+    "${BORG_TESTNET_PREFIX:-198.51.100.}"[0-9]|"${BORG_TESTNET_PREFIX:-198.51.100.}"[0-9][0-9]|"${BORG_TESTNET_PREFIX:-198.51.100.}"[0-9][0-9][0-9])
       _wl_sql="${_wl_sql}INSERT IGNORE INTO tblWhiteList (nodeIP) VALUES ('${_ip}'); " ;;
     *) echo "BorgIOS init: ignoring whitelist entry '${_ip}' (testnet 198.51.100.x only)" >&2 ;;
   esac

@@ -22,7 +22,10 @@ function need(name) {
   return v;
 }
 
-const TESTNET_PREFIX = '198.51.100.';
+// Test-network address prefix. The default matches docker-compose.yml; the end-to-end guard test
+// (tests/e2e) runs on another range because the default one may already be in use on the machine.
+const TESTNET_PREFIX = env.BORG_TESTNET_PREFIX || '198.51.100.';
+if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.$/.test(TESTNET_PREFIX)) die('BORG_TESTNET_PREFIX must look like 198.51.100.');
 const mode = env.BORG_MODE || 'testnet';
 if (mode !== 'testnet' && mode !== 'wg') die('BORG_MODE must be testnet or wg');
 if (mode === 'wg' && env.BORG_I_UNDERSTAND_NO_REAL_FUNDS !== 'yes') {
@@ -155,6 +158,14 @@ function directCheck(host, prt, ms) {
     s.on('connect', function () { fin(true, 'tcp connect ok'); });
   });
 }
+// The trusted peer list for the connection guard (bin/guard.js): the list exactly as the root gave
+// it (wg) or as configured (testnet). Only this script writes it; the node never touches it.
+// No list, no file.
+function writeSeed(list) {
+  const f = require('./guard.js').SEED_FILE;
+  try { fs.unlinkSync(f); } catch (e) { /* none */ }
+  if (list && list.length) fs.writeFileSync(f, JSON.stringify(list.map(function (n) { return { ip: n.ip }; })), { mode: 0o600 });
+}
 async function nodeList() {
   const nl = require('./nodelist.js');
   const file = 'keys/myNodeList-' + port + '-' + cell + '.net';
@@ -176,6 +187,7 @@ async function nodeList() {
       process.exit(75);
     }
     fs.writeFileSync(file, JSON.stringify(list, null, 1), { mode: 0o600 });
+    writeSeed(list);
     info('wrote ' + file + ' (' + list.length + ' nodes, ' + up.length + ' reachable); this node will try to join as a child');
     return;
   }
@@ -187,9 +199,11 @@ async function nodeList() {
     try { list = nl.validate(JSON.stringify(ips.map(function (ip) { return { ip: ip }; }))); }
     catch (e) { die('bad bootstrap list: ' + e.message); }
     fs.writeFileSync(file, JSON.stringify(list, null, 1), { mode: 0o600 });
+    writeSeed(list);
     info('node list: ' + ips.join(', ') + ' (this node joins as a child)');
   } else {
     try { fs.unlinkSync(file); } catch (e) { /* none */ }
+    writeSeed(null);
     info('node list empty: this node starts as ROOT of its own tree (documented single-node mode)');
   }
 }

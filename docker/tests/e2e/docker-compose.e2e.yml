@@ -1,0 +1,178 @@
+# End-to-end test of the connection guard (bin/guard.js) against real containers.
+# Standalone and disposable: its own project name, network, volumes, container names and image
+# tags, so it never touches a normal `borgios` project. Run it with tests/e2e/run.ps1 (or the
+# commands in TEST-PLAN.md). No ports are published, no host paths are mounted.
+#
+# The test network sits on 203.0.113.0/24 (TEST-NET-3) because the normal test network
+# (198.51.100.0/24) may already be in use on the machine, and Docker refuses overlapping ranges.
+#
+#   n1        root of a two-node tree; extra address 203.0.113.51 (the "monitor host")
+#   n2        joins n1; its trusted list (the seed) is n1
+#   friend    203.0.113.51, listed only as n1's BORG_ALLOW_EXTRA
+#   outsider  203.0.113.50, listed nowhere
+
+name: borgtest
+
+x-hardening: &hardening
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  init: true
+  pids_limit: 128
+  mem_limit: 256m
+  cpus: 0.5
+  restart: "no"
+  tmpfs:
+    - /peerTree:uid=10001,gid=10001,mode=0700,size=64m
+    - /tmp:uid=10001,gid=10001,mode=0700,size=16m
+
+x-image: &node-image
+  image: borgtest-node:e2e
+  build:
+    context: ../../..
+    dockerfile: docker/Dockerfile
+    target: app
+    args:
+      NODE_IMAGE: ${NODE_IMAGE:-node:20.18.1-bookworm-slim}
+
+x-env: &env
+  BORG_MODE: testnet
+  BORG_FAKE_PING: "1"
+  BORG_TESTNET_PREFIX: "203.0.113."
+  BORG_DB_USER: shellFarmerDBA
+  BORG_DB_PASS_FILE: /run/borg-secrets/db_app_password
+  BORG_DB_FORWARD: 203.0.113.5:3306
+
+services:
+  secrets-init:
+    <<: *node-image
+    container_name: borgtest-secrets-init
+    user: "0:0"
+    entrypoint: ["/opt/borgios/bin/init-secrets.sh"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    restart: "no"
+    volumes:
+      - borgtest_secrets:/secrets
+
+  db:
+    image: borgtest-db:e2e
+    container_name: borgtest-db
+    build:
+      context: ../../..
+      dockerfile: docker/Dockerfile
+      target: db
+      args:
+        MARIADB_IMAGE: ${MARIADB_IMAGE:-mariadb:11.4.4}
+    depends_on:
+      secrets-init: {condition: service_completed_successfully}
+    environment:
+      MARIADB_DATABASE: shellFarmer
+      MARIADB_USER: shellFarmerDBA
+      MARIADB_PASSWORD_FILE: /run/borg-secrets/db_app_password
+      MARIADB_ROOT_PASSWORD_FILE: /run/borg-secrets/db_root_password
+      MARIADB_ROOT_HOST: localhost
+      MARIADB_AUTO_UPGRADE: "0"
+      BORG_TESTNET_PREFIX: "203.0.113."
+      BORG_WHITELIST_IPS: "203.0.113.11,203.0.113.12"
+    command: [--skip-name-resolve, --local-infile=0, --symbolic-links=0, --max-connections=50, --innodb-buffer-pool-size=64M]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    init: true
+    mem_limit: 512m
+    cpus: 1.0
+    restart: "no"
+    tmpfs: [/run/mysqld, /tmp]
+    volumes:
+      - borgtest_dbdata:/var/lib/mysql
+      - borgtest_secrets:/run/borg-secrets:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks:
+      e2enet: {ipv4_address: 203.0.113.5}
+
+  n1:
+    <<: [*node-image, *hardening]
+    container_name: borgtest-n1
+    hostname: n1
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *env
+      BORG_NODE_NAME: n1
+      BORG_BOOTSTRAP_IPS: ""
+      BORG_ALLOW_EXTRA: "203.0.113.51"
+    volumes:
+      - borgtest_n1_keys:/peerTree/keys
+      - borgtest_secrets:/run/borg-secrets:ro
+    healthcheck:
+      test: ["CMD", "node", "/opt/borgios/bin/healthcheck.js"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      e2enet: {ipv4_address: 203.0.113.11}
+
+  n2:
+    <<: [*node-image, *hardening]
+    container_name: borgtest-n2
+    hostname: n2
+    depends_on:
+      n1: {condition: service_healthy}
+    environment:
+      <<: *env
+      BORG_NODE_NAME: n2
+      BORG_BOOTSTRAP_IPS: "203.0.113.11"
+    volumes:
+      - borgtest_n2_keys:/peerTree/keys
+      - borgtest_secrets:/run/borg-secrets:ro
+    healthcheck:
+      test: ["CMD", "node", "/opt/borgios/bin/healthcheck.js"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      e2enet: {ipv4_address: 203.0.113.12}
+
+  # Query clients: the same image with the node's client scripts, doing nothing else.
+  friend:
+    <<: [*node-image, *hardening]
+    container_name: borgtest-friend
+    entrypoint: ["sleep", "infinity"]
+    networks:
+      e2enet: {ipv4_address: 203.0.113.51}
+
+  outsider:
+    <<: [*node-image, *hardening]
+    container_name: borgtest-outsider
+    entrypoint: ["sleep", "infinity"]
+    networks:
+      e2enet: {ipv4_address: 203.0.113.50}
+
+networks:
+  e2enet:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+          gateway: 203.0.113.1
+
+volumes:
+  borgtest_secrets:
+  borgtest_dbdata:
+  borgtest_n1_keys:
+  borgtest_n2_keys:

@@ -79,6 +79,24 @@ Needs the settings from [AGENT-SETUP.md](AGENT-SETUP.md).
 - [ ] A node whose address is not yet whitelisted logs `UKNOWN_NO_SOUP_4U`, then `next attempt in 60 s`.
       After the address is whitelisted a later attempt joins and the log reports status `online`.
 
+## Connection guard
+
+- [ ] `node --test docker/tests/guard.test.js` (from the repository root, Node 18 or newer) passes all tests. No network or
+      container is needed.
+- [ ] `powershell -File docker\tests\e2e\run.ps1` ends with `all checks passed`. It builds `borgtest-node:e2e` and
+      `borgtest-db:e2e`, runs the disposable project `borgtest` on 203.0.113.0/24 with no published ports, and checks:
+      the monitor host given in `BORG_ALLOW_EXTRA` reaches the console; an unlisted container is dropped on console
+      and receptor; a peer that only joined (observed) reaches the receptor but not the console; the seed peer reaches
+      the console; adding an address to `keys/borg-trusted-peers.json` admits it within seconds without a restart and
+      removing it drops it again. The script then removes the project, its volumes and network, and both image tags.
+      `docker ps` before and after must list the same containers.
+- [ ] In a running node, `docker compose logs node1 | grep borgios-guard` shows `on: ...` and `allow list: trusted(seed)=...`;
+      a refused address shows as `refused <address> on console port 13398`, once per minute per address.
+- [ ] `docker compose exec node1 node /opt/borgios/bin/console.js` prints `http status: 200` and the node's address,
+      status, type and tree size. The container healthcheck stays `healthy` (it connects from loopback).
+- [ ] `wg`: after a start, `docker compose exec node-wg cat /peerTree/keys/borg-trusted-peers.json` holds the addresses of the
+      node list, and `docker compose logs node-wg | grep "allow list"` reports `trusted(seed)=<their number>`.
+
 ## Clean up
 
 - [ ] `docker compose --profile testnet --profile shardnet down -v` and `docker volume ls --filter name=borgios`

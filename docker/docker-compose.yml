@@ -56,6 +56,10 @@ x-node-env: &node-env
   BORG_DB_USER: shellFarmerDBA
   BORG_DB_PASS_FILE: /run/borg-secrets/db_app_password
   BORG_DB_FORWARD: 198.51.100.5:3306
+  # Connection guard (bin/guard.js, README-docker.md "Security model"): extra addresses allowed to reach
+  # the receptor and console ports, and 1 to leave the receptor open to any address.
+  BORG_ALLOW_EXTRA: ${BORG_ALLOW_EXTRA:-}
+  BORG_RECEPTOR_PUBLIC: ${BORG_RECEPTOR_PUBLIC:-}
 
 services:
 
@@ -452,6 +456,8 @@ services:
       BORG_RETRY_S: ${BORG_RETRY_S:-60}
       BORG_JOIN_GRACE_S: ${BORG_JOIN_GRACE_S:-90}
       BORG_TRACE_PEERS: ${BORG_TRACE_PEERS:-1}
+      BORG_ALLOW_EXTRA: ${BORG_ALLOW_EXTRA:-}
+      BORG_RECEPTOR_PUBLIC: ${BORG_RECEPTOR_PUBLIC:-}
       BORG_DB_USER: shellFarmerDBA
       BORG_DB_PASS_FILE: /run/borg-secrets/db_app_password
       BORG_DB_FORWARD: 10.213.79.5:3306

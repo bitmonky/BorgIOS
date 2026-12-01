@@ -108,9 +108,18 @@ Docker volumes. Inside the project network:
 
 The monitor consoles (ports 13398 and 13340) are served by the repository's own `nodeJS/src/networkWebConsole.js`,
 which the image copies like the other upstream files. The console has no authentication of its own. The compose
-file does not publish the monitor ports; reach them only from the compose network.
+file does not publish the monitor ports, and the connection guard (see "Security model") drops every address that is
+not loopback, the node itself, a listed peer or an address you add with `BORG_ALLOW_EXTRA`.
 
-To look inside, use `docker compose exec`.
+To look inside, use `docker compose exec`. For the monitor console, from inside the node (loopback is always allowed):
+
+```
+docker compose exec node1 node /opt/borgios/bin/console.js
+docker compose exec node1 node /opt/borgios/bin/console.js 127.0.0.1 getNodeList
+```
+
+The helper offers only these two read-only questions. Publishing a monitor port is not offered: the node networks are
+`internal` (Docker cannot publish from them) and the `wg` firewall admits only the peer port.
 
 ## Configuration
 
@@ -128,6 +137,8 @@ Defaults work. To change anything, copy `.env.example` to `.env` (git-ignored) a
 | `BORG_I_UNDERSTAND_NO_REAL_FUNDS` | empty | `wg` only: must be `yes` |
 | `BORG_RETRY_S`, `BORG_JOIN_GRACE_S` | 60, 90 | `wg` only: seconds between join attempts (minimum 30), and how long a node may stay alone |
 | `BORG_TRACE_PEERS` | `1` in `wg` | Logs each peer request with its source address |
+| `BORG_ALLOW_EXTRA` | empty | Extra addresses (comma or space separated) allowed to reach the receptor and console ports, for example the host that runs your monitor |
+| `BORG_RECEPTOR_PUBLIC` | empty | `1` leaves the receptor port open to any address. The console guard cannot be switched off |
 | `WG_KEY_FILE`, `WG_ENDPOINT`, `WG_SERVER_PUBKEY`, `WG_ADDRESS`, `WG_MTU` | none | `wg` only: see AGENT-SETUP.md |
 
 Database passwords are not settings. They are generated on first start into the `borg_secrets`
@@ -203,10 +214,72 @@ Things that stay as upstream designed them:
   specification, TR-2a).
 * The node identity key (`keys/peerTreeNet.key`) and TLS key are plain files on the node's volume.
 * The cronoTree receptor (13397) accepts requests without a token and logs "Receptor Security Mode is OFF".
-  It is reachable only inside the project network.
+  Who may reach it is decided by the connection guard below.
 * Docker gives an internal network a gateway address on the host (`198.51.100.1` here). If the host runs
   something sensitive on that address, block it with a host firewall.
 * Containers share the host kernel.
+
+## Security model: the connection guard
+
+The root of the network is the trusted source of who is a peer. The node enforces that on its receptor and
+monitor-console ports with `bin/guard.js`, loaded by `bin/preload.js` (no upstream file is edited).
+
+**What it enforces.** When a TCP connection arrives on a guarded port, the guard looks at the remote address
+before TLS or HTTP is read. If the address is not allowed the socket is destroyed. The refusal is logged as
+`[borgios-guard] refused <address> on <console|receptor> port <n>`, once per address per minute (later refusals in that
+minute are counted in the next line). Guarded ports per cell: `cronoTreeCell` receptor 13397 and console 13398;
+`shardTreeCell` 13355 and 13340 (`ftreeFileMgrCell` and `peerMemoryCell` are in the table too).
+
+| Address | Console | Receptor |
+|---|---|---|
+| Loopback (`127.0.0.0/8`, `::1`) and the container's own addresses | allowed | allowed |
+| `BORG_ALLOW_EXTRA` | allowed | allowed |
+| **Trusted list**: the peers the root gave this node (`keys/borg-trusted-peers.json`) | allowed | allowed |
+| **Observed peers**: the node's own list file and its live peer table | refused | allowed |
+| Anything else, junk, no address | refused | refused (allowed for everyone if `BORG_RECEPTOR_PUBLIC=1`) |
+
+* *Trusted list.* `bin/prepare.js` writes it at every start from the list the node was given (`wg`: the
+  validated list fetched from `BORG_NODE_LIST_URL`; `testnet`: `BORG_BOOTSTRAP_IPS`). The node never writes it. The
+  guard re-reads it every 5 seconds, so a changed file takes effect without a restart. A file that cannot be parsed
+  (for example one caught half-written) is ignored and the previous list stays; a valid empty list clears it.
+  A list entry may be IPv4, IPv6 or `::ffff:` mapped; junk entries are skipped.
+* *Observed peers.* `peerTree.js` keeps its own contact list (`keys/myNodeList-<port>-<cell>.net`, at most 10
+  entries) and a routing table (root, neighbours, children), and it writes them while it runs. They are read from
+  memory and from that file every 5 seconds. A peer that joins the tree is therefore reachable on the receptor within
+  seconds. Addresses reported by other peers are not authenticated, so the console does not use this list: it trusts
+  only the root-provided trusted list and explicit extras.
+* *Fail closed.* Empty or missing lists admit only loopback, the node itself and `BORG_ALLOW_EXTRA`. This holds from
+  the first instant, before the list is read.
+* *Addresses as the code sees them.* A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`; the guard strips
+  that prefix before comparing. In the `wg` profile the relay forwards peers' packets without changing their source
+  address, so the node sees the peers' real addresses (the `[trace-in]` lines show the same values the guard
+  compares).
+* *Bootstrap.* A joining node needs no guarded port to join: joins and tree traffic use the peer port (13396 /
+  13350), which the guard never touches. The root's address comes from the node list, so it is in the trusted list
+  before the cell starts.
+* *Existing connections.* The check happens when a connection is accepted. A connection that was already open when
+  an address leaves the list continues until it closes.
+
+**What it does not protect against.**
+
+* A malicious or compromised root: whoever controls the list controls who is trusted.
+* A listed peer that is hostile. A trusted peer can use the whole console and the
+  receptor. There is no per-peer authentication beyond the list.
+* Spoofed source addresses. The guard trusts the address the kernel reports. On a network where an attacker can
+  send packets with a listed address and receive the replies (the same layer-2 segment, or a compromised router), it
+  cannot tell them from the real peer. A TCP handshake from a spoofed address that the attacker cannot see fails; that
+  is the only protection.
+* The receptor also admits observed peers (see above), which are not authenticated.
+* The peer ports (13396 / 13350) and everything `peerTree.js` serves there. They must accept unknown joiners; the
+  tree protocol and the root's whitelist apply, not the guard.
+* Certificates identify nobody (see above); the guard does not change that.
+* Clients that are not peers. Applications that use a node's receptor from outside the network (for example a user
+  program storing shards) are refused unless you add them to `BORG_ALLOW_EXTRA`, or set `BORG_RECEPTOR_PUBLIC=1` and
+  accept an open receptor. In the `wg` profile the gateway firewall already admits only the peer port, so the guard is
+  a second layer there.
+
+**Tests.** `node --test docker/tests/guard.test.js` (no network, under a second). `docker/tests/e2e/run.ps1` runs
+the guard against real containers on a throwaway project (see [TEST-PLAN.md](TEST-PLAN.md)).
 
 ## Troubleshooting
 
