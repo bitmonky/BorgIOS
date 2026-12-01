@@ -1082,7 +1082,7 @@ class shardTreeObj {
 
             try {
               if (!fs.existsSync(fname)) {
-                resovle(null);
+                resolve(null);
                 console.log(`checkLocalForShard():: file note found`,fname);
                 return;  // file does not exist
               } else {
