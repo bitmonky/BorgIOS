@@ -59,6 +59,13 @@ COPY nodeJS/src/shellFarmerDB.js   /opt/borgios/app/shellFarmerDB.js
 # the repository (peerCrypt, mkyDatef, addslashes) are stubs below.
 COPY nodeJS/src/shardTreeCell.js   /opt/borgios/app/shardTreeCell.js
 COPY nodeJS/src/shardTreeObj.js    /opt/borgios/app/shardTreeObj.js
+# Upstream typo in the 'sendShardHostRes' listener (receptorReqSendShardHost): it tests `host.length` but the array is
+# `hosts`, so a reply throws a ReferenceError. Fixed here on the image's copy only (the repository file is not edited);
+# docker/patches/shard-host-length.js patches the exact expression, notes when upstream already has it, and fails the
+# build if the file changed any other way. Remove this step once upstream is fixed.
+# https://github.com/bitmonky/BorgIOS/blob/main/nodeJS/src/shardTreeObj.js (search: host.length >= j.shard.maxn)
+RUN --mount=type=bind,source=docker/patches,target=/patches \
+    node /patches/shard-host-length.js /opt/borgios/app/shardTreeObj.js
 
 # The monitor console, required by the cell objects.
 COPY nodeJS/src/networkWebConsole.js /opt/borgios/app/networkWebConsole.js
