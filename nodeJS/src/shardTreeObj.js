@@ -1426,7 +1426,7 @@ class shardTreeObj {
       this.net.on('mkyReply',mkyReply = (r) =>{
         if (r.req == 'sendShardHostRes'){
           hosts.push(r.ip);
-          if (host.length >= j.shard.maxn){
+          if (hosts.length >= j.shard.maxn){
             clearTimeout(gtime);
             this.net.removeListener('mkyReply', mkyReply);
             resolve(hosts);
