@@ -161,7 +161,7 @@ checks a saved list offline.
 | `pm2` | Plain `node`, restarted by Docker on failure |
 | `chronyc` and `date -s` | Not installed. See "The clock" |
 | `sFarmAccountant.js` fetched | Not included. `peerTree.js` loads it in a `try/catch` and drops the result, so it is not used |
-| Schema file loaded as is | `shellFarmer.sql` has a `;` only after its last statement, so an init script adds the missing ones. It also adds the `peerMUID` column of `borg_replay_log`, which the shard receptor writes |
+| Schema file loaded as is | `shellFarmer.sql` has a `;` only after its last statement, so an init script adds the missing ones. The columns of `borg_replay_log` that the shard receptor writes come from upstream's `shellAccounting.sql`, applied by the migration step on every start (see "Updating a node") |
 
 Two small corrections keep upstream files unedited in your checkout: the image applies a one-line build-time fix to a
 typo in `shardTreeObj.js` (`docker/patches/`), and `bin/preload.js` ignores a repeated `end()` on an HTTP response
@@ -310,6 +310,46 @@ docker compose exec db sh -c 'mariadb -uroot -p"$(cat /run/borg-secrets/db_root_
 `cronoTreeCellNodeErrors.log` lives in memory and disappears when the container stops; the same errors
 go to the container log.
 
+## Updating a node
+
+From the `docker/` folder:
+
+```
+git pull
+docker compose up -d --build
+```
+
+Keep the same profile flags you started with (for example `--profile testnet`, `--profile shardnet`,
+or `--profile wg` with the service names from AGENT-SETUP.md). `--build` rebuilds the images from the new
+sources, and `up -d` recreates only the containers whose image or settings changed.
+
+What happens to your data: the named volumes (database, generated passwords, node keys, stored shards)
+are kept, so the node keeps its identity and its database rows.
+
+On every `up`, a short one-shot container per database (`db-migrate`, and `migrate-sdb1` to `migrate-sdb3`
+or `migrate-wg` for those profiles) runs `migrate/migrate.sh` before the node starts. It applies the SQL files in
+`/opt/borgios/migrations` that are new or whose SHA-256 changed since they were recorded in the table
+`borgios_docker_migrations` (name, sha256, applied_at) in the node's database, and skips the others
+(`up to date`). Today that is one file, `mySQLTemplates/shellAccounting.sql`, which is upstream's own file,
+copied unchanged; it only adds (`IF NOT EXISTS`) and drops nothing, so running it again changes nothing.
+It also creates the accounting tables it defines; they stay empty. A fresh install gets the same file on its
+first `up`. If a migration fails, the step exits with a one-line message and the node stays stopped
+until it is fixed; the database is left as it was.
+
+See the migration log:
+
+```
+docker compose logs db-migrate          # or migrate-sdb1, migrate-wg
+```
+
+Before an update you may want a copy of the database volume, for example:
+
+```
+docker run --rm -v borgios_borg_dbdata:/from -v "$PWD":/to alpine tar czf /to/dbdata.tgz -C /from .
+```
+
+(Stop the database first with `docker compose stop db` for a consistent copy. The volume names carry the project
+prefix, `borgios_` by default.)
 ## Reset and cleanup
 
 ```

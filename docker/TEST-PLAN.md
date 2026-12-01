@@ -55,6 +55,23 @@ Run from the `docker/` folder. Container names assume the project name `borgios`
 - [ ] `docker compose down` then `docker compose up -d`: passwords and database are kept
       (`secrets-init` prints `already exists, kept`).
 
+## Updating a node (schema migration)
+
+- [ ] After `docker compose up -d`, `docker compose logs db-migrate` shows `shellAccounting.sql: applying (new)`,
+      then `applied`, and `docker compose ps -a` shows `db-migrate` exited with code 0 before `node1` started.
+- [ ] A second `docker compose up -d` leaves `db`, `node1` unchanged (same container ids and start times) and
+      `docker compose logs db-migrate` ends with `shellAccounting.sql: up to date`.
+- [ ] `docker compose exec db sh -c 'mariadb -uroot -p"$(cat /run/borg-secrets/db_root_password)" shellFarmer -e "show columns from borg_replay_log; select name, sha256 from borgios_docker_migrations"'`
+      lists `peerMUID`, `bytesIn`, `bytesOut`, `msgHash`, `logTime` and one ledger row.
+- [ ] Existing volume from an older build (only `peerMUID`, or `peerMUID` and `logTime`): start the older build,
+      insert a row into `borg_replay_log`, `docker compose down` (no `-v`), update and `docker compose up -d --build`.
+      The five columns are present, the row is still there, the node key (`peerTreeNet.key` hash) is unchanged.
+- [ ] `--profile shardnet`: after the update a store through one shard node and a fetch through another returns the
+      same bytes (`docker compose exec shard3 node /opt/borgios/bin/shardclient.js test 198.51.100.22 198.51.100.21 100000`),
+      and no node restarts.
+- [ ] A migration that fails (a scratch copy of a SQL file with a syntax error mounted over
+      `/opt/borgios/migrations`) makes `migrate-*` exit 1 with `FAILED: ... did not apply`, and the node stays in `Created`.
+- [ ] `node --test docker/tests/migrate.test.js` passes (needs a POSIX `sh`; skipped without one).
 ## The clock
 
 - [ ] `docker compose exec node1 date -s '@0'` fails with `Operation not permitted`; the host time does not change.

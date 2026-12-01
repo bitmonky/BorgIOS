@@ -20,6 +20,8 @@
 !nodeJS/src/shardTreeCell.js
 !nodeJS/src/shardTreeObj.js
 !mySQLTemplates/shardTreeTpl.sql
+!mySQLTemplates/shellAccounting.sql
+!docker/migrate
 !docker/shims-wg
 !docker/wg
 !docker/patches

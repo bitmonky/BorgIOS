@@ -61,6 +61,40 @@ x-node-env: &node-env
   BORG_ALLOW_EXTRA: ${BORG_ALLOW_EXTRA:-}
   BORG_RECEPTOR_PUBLIC: ${BORG_RECEPTOR_PUBLIC:-}
 
+# One-shot schema migration for a database service (docker/migrate/migrate.sh). Runs to completion on
+# every `docker compose up`, before the node that uses that database starts. Same image as the
+# database (it has the mariadb client and upstream's migration files), no capabilities, read-only,
+# no published port; it reads the app password from the secrets volume (read-only) and connects as
+# the app user, which owns the database. A failed migration stops the node from starting.
+x-db-migrate: &db-migrate
+  image: borgios-db:local
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+    target: db
+    args:
+      MARIADB_IMAGE: ${MARIADB_IMAGE:-mariadb:11.4.4}
+  user: "10001:10001"
+  entrypoint: ["/opt/borgios/bin/migrate.sh"]
+  command: []
+  environment: &db-migrate-env
+    MIGRATE_USER: shellFarmerDBA
+    MIGRATE_PASS_FILE: /run/borg-secrets/db_app_password
+    MIGRATE_DB: shellFarmer
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  init: true
+  pids_limit: 32
+  mem_limit: 128m
+  cpus: 0.5
+  restart: "no"
+  logging: {driver: json-file, options: {max-size: "1m", max-file: "3"}}
+  tmpfs:
+    - /tmp:uid=10001,gid=10001,mode=0700,size=1m
+  volumes:
+    - borg_secrets:/run/borg-secrets:ro
+
 services:
 
   # ---- one-shot: create DB passwords in a volume on first start --------------
@@ -136,12 +170,24 @@ services:
       testnet:
         ipv4_address: 198.51.100.5
 
+  # ---- schema migration for db: runs on every `up`, node1 waits for it --------
+  db-migrate:
+    <<: *db-migrate
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *db-migrate-env
+      MIGRATE_HOST: 198.51.100.5
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.6
   # ---- node1: root of the test tree (empty node list) ------------------------
   node1:
     <<: [*node-image, *node-hardening]
     hostname: node1
     depends_on:
       db: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
     environment:
       <<: *node-env
       BORG_NODE_NAME: node1
@@ -260,6 +306,40 @@ services:
       testnet:
         ipv4_address: 198.51.100.33
 
+  # Schema migration for each shard database (see db-migrate above); the shard node waits for its own.
+  migrate-sdb1: &shard-migrate
+    <<: *db-migrate
+    profiles: ["shardnet"]
+    depends_on:
+      sdb1: {condition: service_healthy}
+    environment:
+      <<: *db-migrate-env
+      MIGRATE_HOST: 198.51.100.31
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.41
+
+  migrate-sdb2:
+    <<: *shard-migrate
+    depends_on:
+      sdb2: {condition: service_healthy}
+    environment:
+      <<: *db-migrate-env
+      MIGRATE_HOST: 198.51.100.32
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.42
+
+  migrate-sdb3:
+    <<: *shard-migrate
+    depends_on:
+      sdb3: {condition: service_healthy}
+    environment:
+      <<: *db-migrate-env
+      MIGRATE_HOST: 198.51.100.33
+    networks:
+      testnet:
+        ipv4_address: 198.51.100.43
   shard1: &shard-node
     <<: [*node-image, *node-hardening]
     profiles: ["shardnet"]
@@ -268,6 +348,7 @@ services:
     memswap_limit: 512m
     depends_on:
       sdb1: {condition: service_healthy}
+      migrate-sdb1: {condition: service_completed_successfully}
     environment: &shard-env
       <<: *node-env
       BORG_CELL: shardTreeCell
@@ -289,6 +370,7 @@ services:
     hostname: shard2
     depends_on:
       sdb2: {condition: service_healthy}
+      migrate-sdb2: {condition: service_completed_successfully}
       shard1: {condition: service_healthy}
     environment:
       <<: *shard-env
@@ -308,6 +390,7 @@ services:
     hostname: shard3
     depends_on:
       sdb3: {condition: service_healthy}
+      migrate-sdb3: {condition: service_completed_successfully}
       shard1: {condition: service_healthy}
     environment:
       <<: *shard-env
@@ -434,6 +517,17 @@ services:
       wg_internal:
         ipv4_address: 10.213.79.5
 
+  migrate-wg:
+    <<: *db-migrate
+    profiles: ["wg"]
+    depends_on:
+      db-wg: {condition: service_healthy}
+    environment:
+      <<: *db-migrate-env
+      MIGRATE_HOST: 10.213.79.5
+    networks:
+      wg_internal:
+        ipv4_address: 10.213.79.6
   node-wg:
     <<: [*node-image, *node-hardening]
     profiles: ["wg"]
@@ -443,6 +537,7 @@ services:
     restart: unless-stopped            # wg-run.sh keeps its own 60 s backoff between attempts
     depends_on:
       db-wg: {condition: service_healthy}
+      migrate-wg: {condition: service_completed_successfully}
       wg-gw: {condition: service_healthy}
     environment:
       BORG_MODE: wg

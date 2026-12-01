@@ -102,12 +102,38 @@ services:
     networks:
       e2enet: {ipv4_address: 203.0.113.5}
 
+  # Schema migration (docker/migrate/migrate.sh), same as db-migrate in docker-compose.yml.
+  db-migrate:
+    image: borgtest-db:e2e
+    container_name: borgtest-db-migrate
+    user: "10001:10001"
+    entrypoint: ["/opt/borgios/bin/migrate.sh"]
+    command: []
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      MIGRATE_HOST: 203.0.113.5
+      MIGRATE_USER: shellFarmerDBA
+      MIGRATE_PASS_FILE: /run/borg-secrets/db_app_password
+      MIGRATE_DB: shellFarmer
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    mem_limit: 128m
+    restart: "no"
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=0700,size=1m
+    volumes:
+      - borgtest_secrets:/run/borg-secrets:ro
+    networks:
+      e2enet: {ipv4_address: 203.0.113.6}
   n1:
     <<: [*node-image, *hardening]
     container_name: borgtest-n1
     hostname: n1
     depends_on:
       db: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
     environment:
       <<: *env
       BORG_NODE_NAME: n1

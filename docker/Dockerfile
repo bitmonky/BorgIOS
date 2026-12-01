@@ -90,7 +90,7 @@ ENV NODE_ENV=production
 ENTRYPOINT ["/opt/borgios/bin/entrypoint.sh"]
 
 # ---------------------------------------------------------------------------
-# db: stock MariaDB plus the shellFarmer schema, applied at first init only
+# db: stock MariaDB plus the shellFarmer schema (first init) and the migrations (every start)
 # ---------------------------------------------------------------------------
 FROM ${MARIADB_IMAGE} AS db
 COPY --chmod=0444 mySQLTemplates/shellFarmer.sql /opt/borgios/sql/shellFarmer.sql
@@ -103,6 +103,14 @@ RUN chmod 0755 /opt/borgios /opt/borgios/sql
 # shardTreeCell database shardTree, created by db-init/20-shardtree.sh when BORG_SHARDTREE_DB=1.
 COPY --chmod=0444 mySQLTemplates/shardTreeTpl.sql /opt/borgios/sql/shardTreeTpl.sql
 COPY --chmod=0444 docker/db-init/20-shardtree.sh /docker-entrypoint-initdb.d/20-shardtree.sh
+
+# Schema migrations, applied on EVERY `compose up` by the db-migrate services (not only at first
+# init): docker/migrate/migrate.sh applies each file in /opt/borgios/migrations that is new or whose
+# SHA-256 changed since it was recorded in the ledger table borgios_docker_migrations. The
+# files are upstream's own, copied unchanged from the repository.
+COPY --chmod=0444 mySQLTemplates/shellAccounting.sql /opt/borgios/migrations/shellAccounting.sql
+COPY --chmod=0555 docker/migrate/migrate.sh /opt/borgios/bin/migrate.sh
+RUN chmod 0755 /opt/borgios/migrations /opt/borgios/bin
 
 # ---------------------------------------------------------------------------
 # wg: the WireGuard gateway of the `wg` profile. The node SHARES its network namespace.
