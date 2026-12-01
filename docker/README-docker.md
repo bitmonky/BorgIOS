@@ -106,9 +106,9 @@ Docker volumes. Inside the project network:
 | 13355 | storage cell receptor |
 | 3306 | MariaDB. Inside each node container a small forwarder listens on `127.0.0.1:3306`, because the code always connects to that address |
 
-The monitor consoles (ports 13398 and 13340) are not served: their source file
-`networkWebConsole.js` is not in the repository, so the image contains a do-nothing stand-in. To
-use a reviewed copy, put it in `docker/vendor/` (see `vendor/README.txt`).
+The monitor consoles (ports 13398 and 13340) are served by the repository's own `nodeJS/src/networkWebConsole.js`,
+which the image copies like the other upstream files. The console has no authentication of its own. The compose
+file does not publish the monitor ports; reach them only from the compose network.
 
 To look inside, use `docker compose exec`.
 

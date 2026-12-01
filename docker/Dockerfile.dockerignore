@@ -8,6 +8,7 @@
 !nodeJS/src/ptreeReceptorObj.js
 !nodeJS/src/DStreamMgrObj.js
 !nodeJS/src/shellFarmerDB.js
+!nodeJS/src/networkWebConsole.js
 !mySQLTemplates/shellFarmer.sql
 !docker/package.json
 !docker/package-lock.json

@@ -56,13 +56,14 @@ COPY nodeJS/src/ptreeReceptorObj.js /opt/borgios/app/ptreeReceptorObj.js
 COPY nodeJS/src/DStreamMgrObj.js   /opt/borgios/app/DStreamMgrObj.js
 COPY nodeJS/src/shellFarmerDB.js   /opt/borgios/app/shellFarmerDB.js
 # shardTreeCell (storage cell): two more upstream files. Its other requires that are not in
-# the repository (peerCrypt, mkyDatef, addslashes, networkWebConsole) are stubs below.
+# the repository (peerCrypt, mkyDatef, addslashes) are stubs below.
 COPY nodeJS/src/shardTreeCell.js   /opt/borgios/app/shardTreeCell.js
 COPY nodeJS/src/shardTreeObj.js    /opt/borgios/app/shardTreeObj.js
 
-# networkWebConsole.js is required by cronoTreeObj.js but is NOT in this
-# repository (upstream curls it from admin.bitmonky.com). A do-nothing stand-in
-# (and peerCrypt/mkyDatef/addslashes for shardTreeCell) is used unless a human-reviewed copy is placed in docker/vendor/ (see there).
+# The monitor console, required by the cell objects.
+COPY nodeJS/src/networkWebConsole.js /opt/borgios/app/networkWebConsole.js
+# Stand-ins for peerCrypt, mkyDatef and addslashes, which shardTreeCell requires and the
+# repository lacks. A reviewed file in docker/vendor/ overrides a stub of the same name.
 COPY docker/stubs/ /opt/borgios/app/
 COPY docker/vendor/                    /opt/borgios/vendor/
 RUN cp -f /opt/borgios/vendor/*.js /opt/borgios/app/ 2>/dev/null || true
