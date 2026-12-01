@@ -81,6 +81,22 @@ const netHooks = [];
   netHooks.push(g.attachNet);
 }
 
+// 2d. A second end() on a finished response is ignored. Upstream networkWebConsole.js answers
+//     `req=hello` with res.end(...) and then falls through to its last else branch and calls
+//     res.end(...) again. Node reports that as ERR_STREAM_WRITE_AFTER_END, emitted as an 'error'
+//     event on the response with no listener, so it is an uncaught exception and the process
+//     exits. The client already got the first body. Only a call made after the response has
+//     ended is dropped; the first end() runs unchanged and every other error still propagates.
+//     Remove this when upstream stops ending the response twice.
+{
+  const http = require('http');
+  const origEnd = http.ServerResponse.prototype.end;
+  http.ServerResponse.prototype.end = function () {
+    if (this.writableEnded) return this;
+    return origEnd.apply(this, arguments);
+  };
+}
+
 // 3. wg mode only: the features below (trace, join watchdog) apply to nodes that join
 //    an existing network through the tunnel.
 const viaTunnel = (env.BORG_MODE || 'testnet') === 'wg';

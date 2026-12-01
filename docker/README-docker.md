@@ -163,6 +163,10 @@ checks a saved list offline.
 | `sFarmAccountant.js` fetched | Not included. `peerTree.js` loads it in a `try/catch` and drops the result, so it is not used |
 | Schema file loaded as is | `shellFarmer.sql` has a `;` only after its last statement, so an init script adds the missing ones. It also adds the `peerMUID` column of `borg_replay_log`, which the shard receptor writes |
 
+Two small corrections keep upstream files unedited in your checkout: the image applies a one-line build-time fix to a
+typo in `shardTreeObj.js` (`docker/patches/`), and `bin/preload.js` ignores a repeated `end()` on an HTTP response
+that the console file makes for `req=hello`. Each is to be removed once upstream fixes it.
+
 ## The clock
 
 `peerTree.js` tries to correct the operating-system clock with `chronyc makestep` and `date -s`. A

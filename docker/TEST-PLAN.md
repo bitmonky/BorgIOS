@@ -83,6 +83,9 @@ Needs the settings from [AGENT-SETUP.md](AGENT-SETUP.md).
 
 - [ ] `node --test docker/tests/guard.test.js` (from the repository root, Node 18 or newer) passes all tests. No network or
       container is needed.
+- [ ] `node --test docker/tests/preload-end.test.js` passes: with `bin/preload.js` loaded a second `end()` on a finished
+      response does not throw and the client gets the first body; without it the same server exits with
+      `ERR_STREAM_WRITE_AFTER_END`. (`patch.test.js` covers the build-time shard fix the same way.)
 - [ ] `powershell -File docker\tests\e2e\run.ps1` ends with `all checks passed`. It builds `borgtest-node:e2e` and
       `borgtest-db:e2e`, runs the disposable project `borgtest` on 203.0.113.0/24 with no published ports, and checks:
       the monitor host given in `BORG_ALLOW_EXTRA` reaches the console; an unlisted container is dropped on console
