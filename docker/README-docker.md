@@ -148,7 +148,7 @@ Defaults work. To change anything, copy `.env.example` to `.env` (git-ignored) a
 | `BORG_TIME_NODE_LIST_URL` | empty | `wg-time` profile only: https URL of the time cell's node list. Empty means `node-wg-time` will not start |
 | `BORG_I_UNDERSTAND_NO_REAL_FUNDS` | empty | `wg` only: must be `yes` |
 | `BORG_RETRY_S`, `BORG_JOIN_GRACE_S` | 60, 90 | `wg` only: seconds between join attempts (minimum 30), and how long a node may stay alone |
-| `BORG_TRACE_PEERS` | `1` in `wg` | Logs each peer request with its source address |
+| `BORG_TRACE_PEERS` | `0` | Logs each peer request with its source address |
 | `BORG_ALLOW_EXTRA` | empty | Extra addresses (comma or space separated) allowed to reach the receptor and console ports, for example the host that runs your monitor |
 | `BORG_MONITOR_IPS` | empty | `wg` profile: addresses that may reach the console port only (see "Letting a monitor reach the console") |
 | `BORG_RECEPTOR_PUBLIC` | empty | `1` leaves the receptor port open to any address. The console guard cannot be switched off |
@@ -356,10 +356,12 @@ or `migrate-wg` for those profiles) runs `migrate/migrate.sh` before the node st
 `/opt/borgios/migrations` that are new or whose SHA-256 changed since they were recorded in the table
 `borgios_docker_migrations` (name, sha256, applied_at) in the node's database, and skips the others
 (`up to date`). Today that is one file, `mySQLTemplates/shellAccounting.sql`, which is upstream's own file,
-copied unchanged; it only adds (`IF NOT EXISTS`) and drops nothing, so running it again changes nothing.
-It also creates the accounting tables it defines; they stay empty. A fresh install gets the same file on its
+copied unchanged. It creates the tables and columns that are missing (`IF NOT EXISTS`), converts `borg_replay_log` to the
+same character set and collation as the other tables, and drops nothing, so running it again changes nothing.
+The accounting tables it defines stay empty. A fresh install gets the same file on its
 first `up`. If a migration fails, the step exits with a one-line message and the node stays stopped
-until it is fixed; the database is left as it was.
+until it is fixed. MariaDB does not roll back schema changes, so a file that fails part way can leave some of its
+statements applied; every statement in the shipped file is repeatable, so fix the cause and run `up` again.
 
 See the migration log:
 
