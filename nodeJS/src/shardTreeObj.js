@@ -1604,7 +1604,7 @@ class shardTreeObj {
     }
     let doTry = await this.net.reqReply.waitForReply(ip,msg);
 
-    if (doTry.result === 'OK'){
+    if (doTry.result !== 'OK'){
       console.log(`pruneShardCopys():: failed`,doTry);
       return false;
     }
@@ -1615,7 +1615,8 @@ class shardTreeObj {
 
      const reply = {
        req      : 'shardDeleteResult',
-       reqId    : j.reqID,
+       response : 'deleteShardResult',
+       reqId    : j.reqId,
        result   : 'OK'
      }
 
