@@ -454,7 +454,8 @@ services:
       WG_DB_IP: 10.213.79.5
       BORG_PORT: ${BORG_PORT:-13350}
       BORG_CELL: ${BORG_CELL:-shardTreeCell}
-      BORG_MONITOR_IPS: ${BORG_MONITOR_IPS:-}   # opens the console port to these addresses (wg/monitor-rules.sh)
+      BORG_CELLS: ${BORG_CELLS:-}               # several cells behind this gateway (wg/monitor-rules.sh): opens each one's peer port; empty = BORG_CELL + BORG_PORT
+      BORG_MONITOR_IPS: ${BORG_MONITOR_IPS:-}   # opens the console port of each cell to these addresses (wg/monitor-rules.sh)
       NODE_UID: "10001"
     secrets:
       - source: wg_key

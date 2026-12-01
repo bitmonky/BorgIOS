@@ -10,21 +10,20 @@
 #    node cannot set a socket mark without CAP_NET_ADMIN). Matching on uid does not work with the
 #    kernel module: its encapsulated packets keep the node's TCP socket as owner.
 #  - Anything the node's uid sends towards the uplink interface is dropped explicitly.
-#  - INPUT default DROP. Allowed: lo, replies, and NEW tcp to the peer-tree port from wg0, plus
-#    (only when BORG_MONITOR_IPS is set) NEW tcp from wg0 to the cell's console port from those addresses.
+#  - INPUT default DROP. Allowed: lo, replies, and NEW tcp to the peer-tree port of each cell from wg0, plus
+#    (only when BORG_MONITOR_IPS is set) NEW tcp from wg0 to each cell's console port from those addresses.
 #  - FORWARD DROP; IPv6 disabled (sysctl) and dropped.
 # The node has no capabilities, so it cannot change any of this or add a route.
 #
 # Environment: WG_ENDPOINT host:port, WG_SERVER_PUBKEY, WG_ADDRESS (10.99.0.2/24), WG_MTU,
 #   WG_INTERNAL_PREFIX (e.g. 10.213.79.), WG_DB_IP, BORG_PORT, NODE_UID, WG_DNS (info only);
-#   optional BORG_CELL + BORG_MONITOR_IPS (see monitor-rules.sh)
+#   optional BORG_CELL, BORG_CELLS (several cells on one gateway) and BORG_MONITOR_IPS (see monitor-rules.sh)
 set -eu
 umask 077
 : "${WG_ENDPOINT:?}" "${WG_SERVER_PUBKEY:?}" "${WG_ADDRESS:?}" "${WG_INTERNAL_PREFIX:?}" "${WG_DB_IP:?}"
 EP_IP="${WG_ENDPOINT%:*}"; EP_PORT="${WG_ENDPOINT##*:}"
 MTU="${WG_MTU:-1380}"
 NODE_UID="${NODE_UID:-10001}"
-PEER_PORT="${BORG_PORT:-13350}"
 FWMARK=0x1ce51820   # wireguard marks its own encapsulated packets; the node (no CAP_NET_ADMIN) cannot set a socket mark
 D=/run/wg
 mkdir -p "$D"
@@ -59,9 +58,10 @@ ipt -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 # INPUT
 ipt -A INPUT -i lo -j ACCEPT
 ipt -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-ipt -A INPUT -i wg0 -p tcp --dport "$PEER_PORT" -m conntrack --ctstate NEW -j ACCEPT
-# optional: the console port of this cell, from the addresses in BORG_MONITOR_IPS only (monitor-rules.sh)
+# the peer port of each cell (BORG_CELLS, or BORG_CELL + BORG_PORT) and, optionally, its console port from the
+# addresses in BORG_MONITOR_IPS only (monitor-rules.sh)
 . "$(dirname "$0")/monitor-rules.sh"
+peer_rules || exit 78
 monitor_rules
 # IPv6: disabled by sysctl in compose; belt and braces
 ip6tables -P INPUT DROP 2>/dev/null && ip6tables -P OUTPUT DROP && ip6tables -P FORWARD DROP || echo "[wg-gw] note: ip6tables not available (IPv6 is disabled by sysctl)"

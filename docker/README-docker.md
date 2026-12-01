@@ -133,6 +133,7 @@ Defaults work. To change anything, copy `.env.example` to `.env` (git-ignored) a
 | `BORG_TEST_SKEW_MS_NODE3` | `0` | Test only: skews node3's clock by this many milliseconds |
 | `BORG_STORE_CAP_GB` | `5` | Storage-cell size cap in GB |
 | `BORG_CELL`, `BORG_PORT` | storage cell, 13350 | `wg` only: which cell to run and its fixed port (`cronoTreeCell` 13396, `shardTreeCell` 13350) |
+| `BORG_CELLS` | empty | `wg` gateway only: several cells behind one gateway, for example `shardTreeCell,cronoTreeCell`. Opens each cell's peer port (and, with `BORG_MONITOR_IPS`, its console port). Empty means the single cell of `BORG_CELL` and `BORG_PORT`. An unknown name stops the gateway |
 | `BORG_NODE_LIST_URL` | empty | `wg` only: https URL of the node list. Empty means the node will not start |
 | `BORG_I_UNDERSTAND_NO_REAL_FUNDS` | empty | `wg` only: must be `yes` |
 | `BORG_RETRY_S`, `BORG_JOIN_GRACE_S` | 60, 90 | `wg` only: seconds between join attempts (minimum 30), and how long a node may stay alone |
@@ -287,14 +288,15 @@ minute are counted in the next line). Guarded ports per cell: `cronoTreeCell` re
 **Letting a monitor reach the console.** In the `wg` profile a network monitor can poll the node's console without
 being added to `BORG_ALLOW_EXTRA`, which would also open the receptor. Set `BORG_MONITOR_IPS` in `docker/.env` to the
 monitor's address (comma or space separated, IPv4 for the firewall rule) and recreate `wg-gw` and `node-wg`. This
-opens exactly one port, the console port of the node's `BORG_CELL` (for example 13340 for `shardTreeCell`), for new TCP
+opens exactly one port per cell, the console port of the node's `BORG_CELL` (for example 13340 for `shardTreeCell`; with
+`BORG_CELLS`, the console port of each listed cell), for new TCP
 connections from those addresses through `wg0`; the guard admits them on the console and never on the receptor. The
 gateway log lists the rules it added (`[wg-gw] monitor <address> may open console port <port>`), and entries that are
 not IP addresses are reported and ignored. The console has no authentication, so list only monitors you trust. The
 variable is empty by default, which changes nothing, and it has no effect in the other profiles, whose ports are not
 published.
 
-**Tests.** `node --test docker/tests/guard.test.js` and `docker/tests/monitor.test.js` (no network, under a second). `docker/tests/e2e/run.ps1` runs
+**Tests.** `node --test docker/tests/guard.test.js` and `docker/tests/monitor.test.js`, `gateway-cells.test.js` and `preload-forward.test.js` (no network, a few seconds). `docker/tests/e2e/run.ps1` runs
 the guard against real containers on a throwaway project (see [TEST-PLAN.md](TEST-PLAN.md)).
 
 ## Troubleshooting
