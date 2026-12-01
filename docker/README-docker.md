@@ -92,6 +92,16 @@ a static public address and a WireGuard tunnel to it. The steps, the settings an
   `BORG_I_UNDERSTAND_NO_REAL_FUNDS=yes`. It never runs as a lone root.
 * If you restart or recreate `wg-gw`, recreate `node-wg` too:
   `docker compose --profile wg up -d --force-recreate wg-gw node-wg`.
+* Optional second cell: `node-wg-time` runs the time cell (`cronoTreeCell`) behind the same gateway, with the same
+  database and migration step, so the node is a member of the time network as well as the storage network. It has its
+  own profile (`wg-time`), its own keys volume (its own node identity) and its own node list, and does not start
+  unless `BORG_TIME_NODE_LIST_URL` is set. In `docker/.env` set `BORG_CELLS=shardTreeCell,cronoTreeCell` (the
+  gateway then also admits port 13396) and `BORG_TIME_NODE_LIST_URL`, then
+  `docker compose --profile wg --profile wg-time up -d wg-gw db-wg node-wg node-wg-time`. A root accepts a join
+  only from a whitelisted address, so the maintainer needs to whitelist your address for the time cell as well.
+  If you also run the storage cell, both cells forward the database through the same `127.0.0.1:3306`: the second
+  process finds the port taken, shares it and takes over if the first stops. If you restart or recreate `wg-gw`,
+  recreate `node-wg-time` too.
 
 ## Ports and what is published
 
@@ -135,6 +145,7 @@ Defaults work. To change anything, copy `.env.example` to `.env` (git-ignored) a
 | `BORG_CELL`, `BORG_PORT` | storage cell, 13350 | `wg` only: which cell to run and its fixed port (`cronoTreeCell` 13396, `shardTreeCell` 13350) |
 | `BORG_CELLS` | empty | `wg` gateway only: several cells behind one gateway, for example `shardTreeCell,cronoTreeCell`. Opens each cell's peer port (and, with `BORG_MONITOR_IPS`, its console port). Empty means the single cell of `BORG_CELL` and `BORG_PORT`. An unknown name stops the gateway |
 | `BORG_NODE_LIST_URL` | empty | `wg` only: https URL of the node list. Empty means the node will not start |
+| `BORG_TIME_NODE_LIST_URL` | empty | `wg-time` profile only: https URL of the time cell's node list. Empty means `node-wg-time` will not start |
 | `BORG_I_UNDERSTAND_NO_REAL_FUNDS` | empty | `wg` only: must be `yes` |
 | `BORG_RETRY_S`, `BORG_JOIN_GRACE_S` | 60, 90 | `wg` only: seconds between join attempts (minimum 30), and how long a node may stay alone |
 | `BORG_TRACE_PEERS` | `1` in `wg` | Logs each peer request with its source address |

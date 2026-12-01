@@ -96,6 +96,18 @@ Needs the settings from [AGENT-SETUP.md](AGENT-SETUP.md).
 - [ ] A node whose address is not yet whitelisted logs `UKNOWN_NO_SOUP_4U`, then `next attempt in 60 s`.
       After the address is whitelisted a later attempt joins and the log reports status `online`.
 
+- [ ] `node --test docker/tests/gateway-cells.test.js` passes: with `BORG_CELLS` the gateway rule builder emits one peer rule
+      and, with `BORG_MONITOR_IPS`, one console rule per cell and address; an unknown name or a bad `BORG_PORT` adds no
+      rule and stops the gateway; empty keeps the single-cell rule.
+- [ ] `node --test docker/tests/preload-forward.test.js` passes: a second process in the same namespace shares the
+      `127.0.0.1:3306` forwarder and takes over when the first stops.
+- [ ] `wg` with `BORG_CELLS=shardTreeCell,cronoTreeCell`: `docker logs borgios-wg-gw-1` shows `peer port 13350 open for
+      shardTreeCell` and `peer port 13396 open for cronoTreeCell`, and `[wg-gw] rules` lists both `--dport` rules.
+- [ ] `wg-time` profile (needs `BORG_TIME_NODE_LIST_URL`): `docker compose --profile wg --profile wg-time up -d node-wg-time`
+      starts `cronoTreeCell` in the gateway's namespace; its log says `sharing it` for the database forwarder when
+      `node-wg` runs, `docker compose exec node-wg-time node /opt/borgios/bin/healthcheck.js` exits 0, and its own
+      `keys/peerTreeNet.key` differs from `node-wg`'s. With the variable empty it exits 78.
+
 ## Connection guard
 
 - [ ] `node --test docker/tests/guard.test.js` (from the repository root, Node 18 or newer) passes all tests. No network or

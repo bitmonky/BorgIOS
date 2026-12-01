@@ -87,6 +87,8 @@ Set these in a private, git-ignored settings file next to the compose file. The 
 | `BORG_NODE_LIST_URL` | The maintainer's published node list for the cell, `<NODE_LIST_URL>`. Empty means the node will not start. |
 | `BORG_CELL` | Which cell to run. `shardTreeCell` (storage) by default. |
 | `BORG_PORT` | The cell's peer port. 13350 for storage. |
+| `BORG_CELLS` | Optional. Several cells behind the one gateway, for example `shardTreeCell,cronoTreeCell`: the gateway then admits each cell's peer port. Empty means the single `BORG_CELL`. |
+| `BORG_TIME_NODE_LIST_URL` | Optional second cell (profile `wg-time`, service `node-wg-time`, the time cell `cronoTreeCell`, peer port 13396). The maintainer's node list for that cell. Empty means it will not start. |
 | `BORG_STORE_CAP_GB` | Soft limit on stored shards, in GB (default 5). It can overshoot briefly. |
 | `BORG_I_UNDERSTAND_NO_REAL_FUNDS` | Set it to confirm that no real money is involved. |
 | `BORG_RETRY_S` | Seconds between join attempts (default 60). |
@@ -130,7 +132,8 @@ and the machine does not sleep while plugged in.
 ## 10. Asking the maintainer to whitelist
 
 Say which address to whitelist and for which cell, and what the log shows. For example: "Please whitelist
-<RELAY_PUBLIC_IP> for the storage cell. The root answers `UKNOWN_NO_SOUP_4U`."
+<RELAY_PUBLIC_IP> for the storage cell. The root answers `UKNOWN_NO_SOUP_4U`." The time cell is a separate
+network with its own roots, so it needs its own request, naming the cell (`cronoTreeCell`, port 13396).
 
 ## 11. When to pause
 

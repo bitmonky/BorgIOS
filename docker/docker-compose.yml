@@ -5,6 +5,7 @@
 #   docker compose --profile testnet up -d     adds node2 and node3 (same tree)
 #   docker compose --profile shardnet up -d    a 3-node storage-cell test network
 #   docker compose --profile wg up -d          one node joining an existing network (see AGENT-SETUP.md)
+#   docker compose --profile wg --profile wg-time up -d node-wg-time    optional: the time cell as well (README-docker.md)
 #
 # Safe by default: the only network (borgios_testnet) is `internal: true`, so no
 # container can reach the public internet, admin.bitmonky.com, web.bitmonky.com
@@ -564,6 +565,43 @@ services:
       - wg_keys:/peerTree/keys
       - wg_store:/peerTree/ftree
       - borg_secrets:/run/borg-secrets:ro
+
+  # Optional second cell on the same gateway: the time cell (cronoTreeCell, peer port 13396, receptor
+  # 13397, console 13398) joining the real network next to the storage cell. Own profile, so it never
+  # starts with `--profile wg` alone; it also refuses to start while BORG_TIME_NODE_LIST_URL is empty.
+  # Same gateway namespace, same database and migration gate as node-wg; own keys volume (its own
+  # node identity key and TLS pair) and own /peerTree. Set BORG_CELLS=shardTreeCell,cronoTreeCell in
+  # docker/.env so the gateway admits 13396 as well (README-docker.md, AGENT-SETUP.md).
+  #   docker compose --profile wg --profile wg-time up -d node-wg-time
+  node-wg-time:
+    <<: [*node-image, *node-hardening]
+    profiles: ["wg-time"]
+    network_mode: "service:wg-gw"
+    restart: unless-stopped
+    depends_on:
+      db-wg: {condition: service_healthy}
+      migrate-wg: {condition: service_completed_successfully}
+      wg-gw: {condition: service_healthy}
+    environment:
+      BORG_MODE: wg
+      BORG_I_UNDERSTAND_NO_REAL_FUNDS: ${BORG_I_UNDERSTAND_NO_REAL_FUNDS:-}
+      BORG_NODE_NAME: wg1-time
+      BORG_CELL: cronoTreeCell
+      BORG_PORT: "13396"
+      BORG_NODE_LIST_URL: ${BORG_TIME_NODE_LIST_URL:-}
+      BORG_RETRY_S: ${BORG_RETRY_S:-60}
+      BORG_JOIN_GRACE_S: ${BORG_JOIN_GRACE_S:-90}
+      BORG_TRACE_PEERS: ${BORG_TRACE_PEERS:-1}
+      BORG_ALLOW_EXTRA: ${BORG_ALLOW_EXTRA:-}
+      BORG_RECEPTOR_PUBLIC: ${BORG_RECEPTOR_PUBLIC:-}
+      BORG_MONITOR_IPS: ${BORG_MONITOR_IPS:-}
+      BORG_DB_USER: shellFarmerDBA
+      BORG_DB_PASS_FILE: /run/borg-secrets/db_app_password
+      # Same address as node-wg: two cells in one namespace share the 127.0.0.1:3306 forwarder (bin/preload.js)
+      BORG_DB_FORWARD: 10.213.79.5:3306
+    volumes:
+      - wg_time_keys:/peerTree/keys
+      - borg_secrets:/run/borg-secrets:ro
 networks:
   testnet:
     driver: bridge
@@ -596,6 +634,7 @@ volumes:
   wg_dbdata:      # wg profile
   wg_keys:
   wg_store:
+  wg_time_keys:     # wg-time profile: the time cell's own identity and TLS keys
   sdb1_data:        # shardnet profile
   sdb2_data:
   sdb3_data:
