@@ -114,6 +114,12 @@ Needs the settings from [AGENT-SETUP.md](AGENT-SETUP.md).
       a refused address shows as `refused <address> on console port 13398`, once per minute per address.
 - [ ] `docker compose exec node1 node /opt/borgios/bin/console.js` prints `http status: 200` and the node's address,
       status, type and tree size. The container healthcheck stays `healthy` (it connects from loopback).
+- [ ] `node --test docker/tests/monitor.test.js` passes: `BORG_MONITOR_IPS` is admitted on the console and refused on the
+      receptor, junk entries are reported, and the gateway rule builder (`wg/monitor-rules.sh`, run against a fake
+      `iptables`) emits one `-A INPUT -i wg0 -s <ip> -p tcp --dport <console port> ... --ctstate NEW -j ACCEPT` per valid
+      address and nothing for invalid or empty input (needs a POSIX `sh`; set `BORG_TEST_SH` if it is not on PATH).
+- [ ] `wg` with `BORG_MONITOR_IPS=<address>`: `docker logs borgios-wg-gw-1` shows `monitor <address> may open console port <port>`
+      and one extra `--dport <console port>` rule in `[wg-gw] rules`; with the variable empty there is no such rule.
 - [ ] `wg`: after a start, `docker compose exec node-wg cat /peerTree/keys/borg-trusted-peers.json` holds the addresses of the
       node list, and `docker compose logs node-wg | grep "allow list"` reports `trusted(seed)=<their number>`.
 

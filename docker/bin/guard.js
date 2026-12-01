@@ -8,7 +8,7 @@
 // Who is allowed
 //   always     loopback, this container's own addresses, BORG_ALLOW_EXTRA
 //   console    + the SEED list: the peers the root gave us (keys/borg-trusted-peers.json,
-//                written by prepare.js and never by the node)
+//                written by prepare.js and never by the node) + BORG_MONITOR_IPS (console only)
 //   receptor   + the OBSERVED peers: the node's own list file and its live peer table. Addresses
 //                reported by other peers are not authenticated; that is why the console does not trust it.
 // An empty or missing list admits nobody beyond "always" (fail closed). BORG_RECEPTOR_PUBLIC=1
@@ -89,6 +89,8 @@ function createGuard(o) {
   const nodeFile = 'keys/myNodeList-' + ports.peer + '-' + o.cell + '.net';
   const ex = parseExtra(o.extra);
   if (ex.bad.length) log('[borgios-guard] BORG_ALLOW_EXTRA: ignoring ' + ex.bad.length + ' entry(ies) that are not IP addresses: ' + ex.bad.join(' '));
+  const mon = parseExtra(o.monitors);
+  if (mon.bad.length) log('[borgios-guard] BORG_MONITOR_IPS: ignoring ' + mon.bad.length + ' entry(ies) that are not IP addresses: ' + mon.bad.join(' '));
   let seed = new Set(), fileSet = new Set(), liveSet = new Set(), own = new Set();
   let lastDesc = '';
   const refused = new Map();
@@ -110,7 +112,7 @@ function createGuard(o) {
     fileSet = load(nodeFile, fileSet);
     try { liveSet = new Set(o.live().map(function (x) { return normalize(x && typeof x === 'object' ? x.ip : x); }).filter(Boolean)); } catch (e) { /* keep last */ }
     try { own = new Set(o.own().map(normalize).filter(Boolean)); } catch (e) { /* keep last */ }
-    const d = 'trusted(seed)=' + seed.size + ' observed=' + new Set([...fileSet, ...liveSet]).size + ' extra=' + ex.set.size + ' own=' + own.size;
+    const d = 'trusted(seed)=' + seed.size + ' observed=' + new Set([...fileSet, ...liveSet]).size + ' extra=' + ex.set.size + ' monitor=' + mon.set.size + ' own=' + own.size;
     if (d !== lastDesc) { lastDesc = d; log('[borgios-guard] allow list: ' + d); }
   }
   function kind(localPort) {
@@ -120,6 +122,7 @@ function createGuard(o) {
   }
   function allowed(a, k) {
     if (isLoopback(a) || own.has(a) || ex.set.has(a) || seed.has(a)) return true;
+    if (k === 'console' && mon.set.has(a)) return true;   // BORG_MONITOR_IPS: the console only
     return k === 'receptor' && (!!o.receptorPublic || fileSet.has(a) || liveSet.has(a));
   }
   function logRefusal(a, k, port) {
@@ -155,6 +158,7 @@ function start(env) {
   const g = createGuard({
     cell: cell,
     extra: env.BORG_ALLOW_EXTRA,
+    monitors: env.BORG_MONITOR_IPS,
     receptorPublic: env.BORG_RECEPTOR_PUBLIC === '1',
     read: function (f) { try { return fs.readFileSync(f, 'utf8'); } catch (e) { return null; } },
     own: function () {

@@ -453,6 +453,8 @@ services:
       WG_INTERNAL_PREFIX: "10.213.79."
       WG_DB_IP: 10.213.79.5
       BORG_PORT: ${BORG_PORT:-13350}
+      BORG_CELL: ${BORG_CELL:-shardTreeCell}
+      BORG_MONITOR_IPS: ${BORG_MONITOR_IPS:-}   # opens the console port to these addresses (wg/monitor-rules.sh)
       NODE_UID: "10001"
     secrets:
       - source: wg_key
@@ -553,6 +555,7 @@ services:
       BORG_TRACE_PEERS: ${BORG_TRACE_PEERS:-1}
       BORG_ALLOW_EXTRA: ${BORG_ALLOW_EXTRA:-}
       BORG_RECEPTOR_PUBLIC: ${BORG_RECEPTOR_PUBLIC:-}
+      BORG_MONITOR_IPS: ${BORG_MONITOR_IPS:-}   # wg only: console port, these addresses (the other services are not reachable from outside)
       BORG_DB_USER: shellFarmerDBA
       BORG_DB_PASS_FILE: /run/borg-secrets/db_app_password
       BORG_DB_FORWARD: 10.213.79.5:3306
