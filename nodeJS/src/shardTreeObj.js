@@ -39,6 +39,16 @@ function calculateHash(txt) {
   const crypto = require('crypto');
   return crypto.createHash('sha256').update(txt).digest('hex');
 }
+// A shard hash and a hashID are SHA-256 hex (64 characters). They are used in file names and
+// queries, so anything else is refused before use. hashID may be absent for an isMemory lookup.
+function isHex64(s) {
+  return typeof s === 'string' && /^[0-9a-fA-F]{64}$/.test(s);
+}
+function isValidShardRef(shard) {
+  if (!shard || !isHex64(shard.hash)) return false;
+  if (shard.isMemory === true && (shard.hashID === undefined || shard.hashID === null)) return true;
+  return isHex64(shard.hashID);
+}
 
 class Mutex {
   constructor() {
@@ -217,6 +227,10 @@ class shardTreeCellReceptor{
             //console.log('{"error":"missing hashID or index"}');
             return res.end('{"error":"missing hashID or index"}');
           }
+          if (!isHex64(meta.hashID)) {
+            res.statusCode = 400;
+            return res.end('{"error":"invalid hashID"}');
+          }
 
           // Prepare to receive raw binary
           const chunks = [];
@@ -298,6 +312,12 @@ class shardTreeCellReceptor{
               }
               j.msg.borgToken = j.borgToken;
 
+              if (['storeShard','requestShard','deleteShard'].includes(j.msg.req) && !isValidShardRef(j.msg.shard)){
+                res.setHeader('Content-Type', 'application/json');
+                res.writeHead(400);
+                res.end('{"result":0,"error":"invalid shard hash or hashID"}');
+                return;
+              }
               if (j.msg.req == 'storeShard'){
                 //console.log(`store shar:`,j);
                 res.setHeader('Content-Type', 'application/json');
@@ -819,6 +839,11 @@ class shardTreeObj {
       return true;
     }
     if (j.req === 'sendShardMeta'){
+      if (!isValidShardRef(j.shard)){
+        console.log('sendShardMeta():: invalid shard hash or hashID... refused');
+        this.net.sendReply(j.remIp,{response:'sendShardMetaResult',reqId:j.reqId,result:'FAILED_INVALID_ID',tRec:[]});
+        return;
+      }
       this.sendShardMeta(j);
       return;
     }
@@ -827,6 +852,11 @@ class shardTreeObj {
       return true;
     }
     if (j.req === 'sendByBinShard'){
+      if (!isHex64(j.shardId) || !(j.sownId === undefined || j.sownId === null || /^[0-9]+$/.test(String(j.sownId)))){
+        console.log('sendByBinShard():: invalid shardId or sownId... refused');
+        this.net.sendReply(j.remIp,{reqId:j.reqId,response:'sendByBinShardResult',result:'SEND_BIN_FAILED',strReqId:null});
+        return true;
+      }
       this.sendByBinShard(j);
       return true;
     }
@@ -835,6 +865,11 @@ class shardTreeObj {
       return true;
     }
     if (j.req === 'deleteShard'){
+      if (!isValidShardRef(j.shard)){
+        console.log('doDeleteShard():: invalid shard hash or hashID... refused');
+        this.net.sendReply(j.remIp,{req:'shardDeleteResult',response:'deleteShardResult',reqId:j.reqId,result:'FAIL_INVALID_ID'});
+        return;
+      }
       this.doDeleteShard(j);
       return;
     }
@@ -857,6 +892,11 @@ class shardTreeObj {
     if (j.msg.to == 'shardCells'){
       this.updatePShardcellDB(j);  
       if (j.msg.req){
+        const refOk = (j.msg.req == 'shardAudit') ? (isHex64(j.msg.hash) && isHex64(j.msg.hashID)) : isValidShardRef(j.msg.shard);
+        if (['sendShardHost','sendShard','shardAudit','deleteShard'].includes(j.msg.req) && !refOk){
+          console.log(`handleBCast():: ${j.msg.req} with invalid shard hash or hashID... ignored`);
+          return;
+        }
         if (j.msg.req == 'sendShardHost'){
           this.doSendShardHost(j.msg,j.remIp);
           return;
@@ -1993,6 +2033,11 @@ class shardTreeObj {
     j.shard.data = j.buffer;
 
     console.log('got request store shard',j);
+    if (!isValidShardRef(j.shard)){
+      console.log('storeShard():: invalid shard hash or hashID... NOT stored');
+      this.net.endRes(remIp,`{"shardStoreRes":false,"error":"invalid shard hash or hashID"}`);
+      return;
+    }
     if (j.fileInfo.repair){
       const tRec = await this.getShardRecordFor(j);
       if (tRec.length === 0){
