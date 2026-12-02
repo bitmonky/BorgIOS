@@ -1,0 +1,13 @@
+#!/bin/sh
+# TESTNET-ONLY shim, put first on PATH by bin/entrypoint.sh when BORG_MODE=testnet
+# and BORG_FAKE_PING=1. It exists for exactly one call in peerTree.js
+# (checkInternet): exec('ping -c 1 8.8.8.8'). On the internal test network that
+# can never succeed, and a failure makes the node think "it's me that is offline"
+# and exit(1) the moment any peer goes silent.
+# It sends nothing. It answers only that exact command line; anything else fails.
+if [ "$#" -eq 3 ] && [ "$1" = "-c" ] && [ "$2" = "1" ] && [ "$3" = "8.8.8.8" ]; then
+  echo "borgios-docker shim: testnet mode, no ICMP sent, reporting 8.8.8.8 as reachable"
+  exit 0
+fi
+echo "ping: not available in this container" >&2
+exit 2
