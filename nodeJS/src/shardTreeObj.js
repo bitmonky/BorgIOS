@@ -39,6 +39,16 @@ function calculateHash(txt) {
   const crypto = require('crypto');
   return crypto.createHash('sha256').update(txt).digest('hex');
 }
+// A shard hash and a hashID are SHA-256 hex (64 characters). They are used in file names and
+// queries, so anything else is refused before use. hashID may be absent for an isMemory lookup.
+function isHex64(s) {
+  return typeof s === 'string' && /^[0-9a-fA-F]{64}$/.test(s);
+}
+function isValidShardRef(shard) {
+  if (!shard || !isHex64(shard.hash)) return false;
+  if (shard.isMemory === true && (shard.hashID === undefined || shard.hashID === null)) return true;
+  return isHex64(shard.hashID);
+}
 
 class Mutex {
   constructor() {
@@ -217,6 +227,10 @@ class shardTreeCellReceptor{
             //console.log('{"error":"missing hashID or index"}');
             return res.end('{"error":"missing hashID or index"}');
           }
+          if (!isHex64(meta.hashID)) {
+            res.statusCode = 400;
+            return res.end('{"error":"invalid hashID"}');
+          }
 
           // Prepare to receive raw binary
           const chunks = [];
@@ -298,6 +312,12 @@ class shardTreeCellReceptor{
               }
               j.msg.borgToken = j.borgToken;
 
+              if (['storeShard','requestShard','deleteShard'].includes(j.msg.req) && !isValidShardRef(j.msg.shard)){
+                res.setHeader('Content-Type', 'application/json');
+                res.writeHead(400);
+                res.end('{"result":0,"error":"invalid shard hash or hashID"}');
+                return;
+              }
               if (j.msg.req == 'storeShard'){
                 //console.log(`store shar:`,j);
                 res.setHeader('Content-Type', 'application/json');
@@ -739,16 +759,16 @@ class shardTreeObj {
   }
   updatePShardcellDB(j){
     //console.log('Reviewing PeerTree Nodes DB',j);
-    var SQL = "SELECT count(*)nRec FROM shardTree.shardCells where scelAddress = '"+j.remIp+"'";
-    con.query(SQL,(err, result, fields)=> {
+    var SQL = "SELECT count(*)nRec FROM shardTree.shardCells where scelAddress = ?";
+    con.query(SQL,[String(j.remIp)],(err, result, fields)=> {
       if (err) {
         //console.log(err);
       } 
       else {
         if (result[0].nRec == 0){
           SQL = "insert into shardTree.shardCells (scelAddress,scelLastStatus,scelLastMsg)";
-          SQL += "values ('"+j.remIp+"','New',now())";
-          con.query(SQL,(err, result, fields)=>{
+          SQL += "values (?,'New',now())";
+          con.query(SQL,[String(j.remIp)],(err, result, fields)=>{
             if (err){
               //console.log(err);
             }
@@ -756,9 +776,9 @@ class shardTreeObj {
         }
 	else {
           SQL = "update shardTree.shardCells set scelLastStatus = 'online',scelLastMsg = now() ";
-          SQL += "where scelAddress = '"+j.remIp+"'";
+          SQL += "where scelAddress = ?";
           //console.log(SQL);
-          con.query(SQL,(err, result, fields)=>{
+          con.query(SQL,[String(j.remIp)],(err, result, fields)=>{
             if (err){
               //console.log(err);
             }
@@ -770,16 +790,16 @@ class shardTreeObj {
   doNodesDBMaint(){
    //console.log('Reviewing PeerTree Nodes DB',this.net.nodes);
     this.net.nodes.forEach((node) => {
-      var SQL = "SELECT count(*)nRec FROM shardTree.shardCells where scelAddress = '"+node.ip+"'";
-      con.query(SQL, function (err, result, fields) {
+      var SQL = "SELECT count(*)nRec FROM shardTree.shardCells where scelAddress = ?";
+      con.query(SQL, [String(node.ip)], function (err, result, fields) {
         if (err) {
           //console.log(err);
         } 
         else {
           if (result[0].nRec == 0){
             SQL = "insert into shardTree.shardCells (scelAddress,scelLastStatus,scelLastMsg)";
-            SQL += "values ('"+node.ip+"','New',now())";
-            con.query(SQL, function (err, result, fields) {
+            SQL += "values (?,'New',now())";
+            con.query(SQL, [String(node.ip)], function (err, result, fields) {
               if (err) {
                 //console.log(err);
               }   
@@ -819,6 +839,11 @@ class shardTreeObj {
       return true;
     }
     if (j.req === 'sendShardMeta'){
+      if (!isValidShardRef(j.shard)){
+        console.log('sendShardMeta():: invalid shard hash or hashID... refused');
+        this.net.sendReply(j.remIp,{response:'sendShardMetaResult',reqId:j.reqId,result:'FAILED_INVALID_ID',tRec:[]});
+        return;
+      }
       this.sendShardMeta(j);
       return;
     }
@@ -827,6 +852,11 @@ class shardTreeObj {
       return true;
     }
     if (j.req === 'sendByBinShard'){
+      if (!isHex64(j.shardId) || !(j.sownId === undefined || j.sownId === null || /^[0-9]+$/.test(String(j.sownId)))){
+        console.log('sendByBinShard():: invalid shardId or sownId... refused');
+        this.net.sendReply(j.remIp,{reqId:j.reqId,response:'sendByBinShardResult',result:'SEND_BIN_FAILED',strReqId:null});
+        return true;
+      }
       this.sendByBinShard(j);
       return true;
     }
@@ -835,6 +865,11 @@ class shardTreeObj {
       return true;
     }
     if (j.req === 'deleteShard'){
+      if (!isValidShardRef(j.shard)){
+        console.log('doDeleteShard():: invalid shard hash or hashID... refused');
+        this.net.sendReply(j.remIp,{req:'shardDeleteResult',response:'deleteShardResult',reqId:j.reqId,result:'FAIL_INVALID_ID'});
+        return;
+      }
       this.doDeleteShard(j);
       return;
     }
@@ -857,6 +892,11 @@ class shardTreeObj {
     if (j.msg.to == 'shardCells'){
       this.updatePShardcellDB(j);  
       if (j.msg.req){
+        const refOk = (j.msg.req == 'shardAudit') ? (isHex64(j.msg.hash) && isHex64(j.msg.hashID)) : isValidShardRef(j.msg.shard);
+        if (['sendShardHost','sendShard','shardAudit','deleteShard'].includes(j.msg.req) && !refOk){
+          console.log(`handleBCast():: ${j.msg.req} with invalid shard hash or hashID... ignored`);
+          return;
+        }
         if (j.msg.req == 'sendShardHost'){
           this.doSendShardHost(j.msg,j.remIp);
           return;
@@ -921,8 +961,8 @@ class shardTreeObj {
      if (j.xIPs.includes(this.net.nIp)){
        return;
      }
-     var SQL = `select sownID from shardTree.shardOwners where sownMUID = '${j.shard.from}'`;
-     con.query(SQL , async(err, result,fields)=>{
+     var SQL = `select sownID from shardTree.shardOwners where sownMUID = ?`;
+     con.query(SQL , [String(j.shard.from)], async(err, result,fields)=>{
        if (err){
         //console.log(err);
        }
@@ -930,8 +970,8 @@ class shardTreeObj {
          var sownID = null;
          if (result.length != 0){
            sownID = result[0].sownID;
-           var SQL = `select shardHash from shardTree.shards where shardOwnerID = ${sownID} and shardHash = '${j.shard.hash}'`;
-           con.query(SQL, (err, result, fields)=> {
+           var SQL = `select shardHash from shardTree.shards where shardOwnerID = ? and shardHash = ?`;
+           con.query(SQL, [sownID, String(j.shard.hash)], (err, result, fields)=> {
              if (err){
                //console.log(err);
              }
@@ -954,8 +994,8 @@ class shardTreeObj {
     });
   }
   doShardAudit(j,remIp){
-     var SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash ='${j.hash}' and shardHashID = '${j.hashID}'`;
-     con.query(SQL , async(err, result,fields)=>{
+     var SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash = ? and shardHashID = ?`;
+     con.query(SQL , [String(j.hash), String(j.hashID)], async(err, result,fields)=>{
        if (err){
          console.log(err,SQL);
        }
@@ -1054,13 +1094,13 @@ class shardTreeObj {
   }
   async checkLocalForShard(j){
     return new Promise((resolve)=>{
-      var SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash ='${j.shard.hash}' and shardHashID = '${j.shard.hashID}'`;
+      var SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash = ? and shardHashID = ?`;
       if (j.shard?.isMemory === true) {
-        SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash ='${j.shard.hash}'`;
+        SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash = ?`;
       }
       //console.log(`checkLocalForShard():: `,SQL,j);
 
-      con.query(SQL , async(err, result,fields)=>{
+      con.query(SQL , j.shard?.isMemory === true ? [String(j.shard.hash)] : [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
         if (err){
           console.log(err);
           resolve(null);
@@ -1111,12 +1151,12 @@ class shardTreeObj {
   doSendShardToOwner(j,remIp){
      console.log('shard request from: ',remIp);
   
-     var SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash ='${j.shard.hash}' and shardHashID = '${j.shard.hashID}'`;
+     var SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash = ? and shardHashID = ?`;
      if (j.shard?.isMemory === true) {
-       SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash ='${j.shard.hash}'`;
+       SQL = `SELECT count(*) nRec ,shardOwnerID as sownID FROM shardTree.shards where shardHash = ?`;
      }
 
-     con.query(SQL , async(err, result,fields)=>{
+     con.query(SQL , j.shard?.isMemory === true ? [String(j.shard.hash)] : [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
        if (err){
          console.log(err);
        }
@@ -1197,8 +1237,8 @@ class shardTreeObj {
       //console.log('Shard Signature Invalid... NOT deleted');
        return;
      }
-     var SQL = "select sownID from shardTree.shardOwners where sownMUID = '"+j.shard.ownerID+"'";
-     con.query(SQL , async(err, result,fields)=>{
+     var SQL = "select sownID from shardTree.shardOwners where sownMUID = ?";
+     con.query(SQL , [String(j.shard.ownerID)], async(err, result,fields)=>{
        if (err){
         //console.log('shard delete',err);
        }
@@ -1215,8 +1255,8 @@ class shardTreeObj {
            fs.unlink(fname, (err)=>{
              if (err) {console.log('shard delete all.. File not found:',fname);}
              else {
-               var SQL = "delete from shardTree.shardOwners where sownMUID = '"+j.shard.ownerID+"'";
-               con.query(SQL , async(err, result,fields)=>{
+               var SQL = "delete from shardTree.shardOwners where sownMUID = ?";
+               con.query(SQL , [String(j.shard.ownerID)], async(err, result,fields)=>{
                  if (err){
                   //console.log('shard delete all fail',err);
                  }
@@ -1249,8 +1289,8 @@ class shardTreeObj {
 
      // Try to locate a shard by this owner.
 
-     var SQL = `select shardHash,shardOwnSignature from shardTree.shards where shardHash='${j.shard.hash}' and shardHashID = '${j.shard.hashID}' `;
-     con.query(SQL , async(err, result,fields)=>{
+     var SQL = `select shardHash,shardOwnSignature from shardTree.shards where shardHash = ? and shardHashID = ? `;
+     con.query(SQL , [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
        if (err){
          console.log('shard delete db error',err);
        }
@@ -1277,8 +1317,8 @@ class shardTreeObj {
              return;
            }
 
-           SQL = `select count(*) nRec from shardTree.shards where shardHash='${j.shard.hash}' `;
-           con.query(SQL , async(err, result,fields)=>{
+           SQL = `select count(*) nRec from shardTree.shards where shardHash = ? `;
+           con.query(SQL , [String(j.shard.hash)], async(err, result,fields)=>{
              if (err){
                console.log('doDeleteShardByOwner():: db error',err);
              }
@@ -1296,8 +1336,8 @@ class shardTreeObj {
                  });
                }
                // Delete shard pointer rec for this shard                
-               SQL = `delete from shardTree.shards where shardHash='${j.shard.hash}' and shardHashID = '${j.shard.hashID}' `;
-               con.query(SQL , async(err, result,fields)=>{
+               SQL = `delete from shardTree.shards where shardHash = ? and shardHashID = ? `;
+               con.query(SQL , [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
                  if (err){
                    console.log('doDeleteShardByOwner():: db error',err);
                  }
@@ -1623,8 +1663,8 @@ class shardTreeObj {
 
      // Try to locate a shard by this owner.
 
-     var SQL = `select shardHash,shardOwnSignature from shardTree.shards where shardHash='${j.shard.hash}' and shardHashID = '${j.shard.hashID}' `;
-     con.query(SQL , async(err, result,fields)=>{
+     var SQL = `select shardHash,shardOwnSignature from shardTree.shards where shardHash = ? and shardHashID = ? `;
+     con.query(SQL , [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
        if (err){
          reply.result = 'FAIL_DB_ERR';
          console.log(`doDeleteShard():: audit no shard db record to delete.`,err,SQL);
@@ -1641,8 +1681,8 @@ class shardTreeObj {
          else {
            let sRec = result[0];
 
-           SQL = `select count(*) nRec from shardTree.shards where shardHash='${j.shard.hash}' `;
-           con.query(SQL , async(err, result,fields)=>{
+           SQL = `select count(*) nRec from shardTree.shards where shardHash = ? `;
+           con.query(SQL , [String(j.shard.hash)], async(err, result,fields)=>{
              if (err){
                reply.result = 'FAIL_DB_ERR02';
                console.log(`doDeleteShard():: audit no shard db record to delete.`,err,SQL);
@@ -1663,8 +1703,8 @@ class shardTreeObj {
                  });
                }
                // Delete shard pointer rec for this shard
-               SQL = `delete from shardTree.shards where shardHash='${j.shard.hash}' and shardHashID = '${j.shard.hashID}' `;
-               con.query(SQL , async(err, result,fields)=>{
+               SQL = `delete from shardTree.shards where shardHash = ? and shardHashID = ? `;
+               con.query(SQL , [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
                  if (err){
                    reply.result = 'FAIL_DB_ERR03';
                    console.log(`doDeleteShard():: audit no shard db record to delete.`,err,SQL);
@@ -1864,9 +1904,9 @@ class shardTreeObj {
   }
   createNewSOWN(sown){
     return new Promise((resolve,reject)=>{
-      var SQL = "insert into shardTree.shardOwners (sownMUID) values ('"+sown+"');";
+      var SQL = "insert into shardTree.shardOwners (sownMUID) values (?);";
       SQL += "SELECT LAST_INSERT_ID() AS newSownID;";
-      con.query(SQL , (err, result,fields)=>{
+      con.query(SQL , [String(sown)], (err, result,fields)=>{
         if (err){
          //console.log(err);
 	  resolve(null);
@@ -1993,6 +2033,11 @@ class shardTreeObj {
     j.shard.data = j.buffer;
 
     console.log('got request store shard',j);
+    if (!isValidShardRef(j.shard)){
+      console.log('storeShard():: invalid shard hash or hashID... NOT stored');
+      this.net.endRes(remIp,`{"shardStoreRes":false,"error":"invalid shard hash or hashID"}`);
+      return;
+    }
     if (j.fileInfo.repair){
       const tRec = await this.getShardRecordFor(j);
       if (tRec.length === 0){
@@ -2063,10 +2108,10 @@ class shardTreeObj {
       const shardFile = ftreeRoot+shardHash + '.srd';
       try {
         // 1. Check DB for existing shard record
-        const SQL = `SELECT count(*) AS nRec FROM shardTree.shards WHERE shardHashID = '${j.shard.hashID}' AND shardHash = '${j.shard.hash}'`;
+        const SQL = `SELECT count(*) AS nRec FROM shardTree.shards WHERE shardHashID = ? AND shardHash = ?`;
 
        const [result] = await new Promise((resolve, reject) => {
-         con.query(SQL, (err, res) => err ? reject(err) : resolve(res));
+         con.query(SQL, [String(j.shard.hashID), String(j.shard.hash)], (err, res) => err ? reject(err) : resolve(res));
        });
 
        // 2. If DB says shard exists → verify file
