@@ -1289,7 +1289,7 @@ class shardTreeObj {
 
      // Try to locate a shard by this owner.
 
-     var SQL = `select shardHash,shardOwnSignature from shardTree.shards where shardHash = ? and shardHashID = ? `;
+     var SQL = `select shardHash,shardOwnerID,shardOwnSignature from shardTree.shards where shardHash = ? and shardHashID = ? `;
      con.query(SQL , [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
        if (err){
          console.log('shard delete db error',err);
@@ -1328,7 +1328,7 @@ class shardTreeObj {
                if (nRec == 1 ) { 
                  console.log(`doDeleteShardByOwner():: last shard pointer... remove shard file`);
                  var fsdat = null;
-                 const fname = `${ftreeRoot}${j.shard.hashID}.srd`;
+                 const fname = this.shardFileName(j.shard.hash,sRec.shardOwnerID);
                  fs.unlink(fname, (err)=>{
                    if (err) {
                      console.log('doDeleteShardByOwner():: shard delete file not found:',fname);
@@ -1663,7 +1663,7 @@ class shardTreeObj {
 
      // Try to locate a shard by this owner.
 
-     var SQL = `select shardHash,shardOwnSignature from shardTree.shards where shardHash = ? and shardHashID = ? `;
+     var SQL = `select shardHash,shardOwnerID,shardOwnSignature from shardTree.shards where shardHash = ? and shardHashID = ? `;
      con.query(SQL , [String(j.shard.hash), String(j.shard.hashID)], async(err, result,fields)=>{
        if (err){
          reply.result = 'FAIL_DB_ERR';
@@ -1695,7 +1695,7 @@ class shardTreeObj {
                if (nRec == 1 ) {
                  console.log(`doDeleteShardr():: audit last shard pointer... remove shard file`);
                  var fsdat = null;
-                 const fname = `${ftreeRoot}${j.shard.hashID}.srd`;
+                 const fname = this.shardFileName(j.shard.hash,sRec.shardOwnerID);
                  fs.unlink(fname, (err)=>{
                    if (err) {
                      console.log('doDeleteShard():: audit shard delete file not found:',fname);
@@ -1982,6 +1982,13 @@ class shardTreeObj {
     });   
     this.net.sendReply(j.remIp,reply);
     return;
+  }
+  // Path of the stored bytes: the name the store and the read path use (<hash>.srd, or <ownerId>-<hash>.srd
+  // for a record that carries an owner id).
+  shardFileName(hash,sownID){
+    let fname = hash+'.srd';
+    if (sownID) fname = `${sownID}-${fname}`;
+    return ftreeRoot + fname;
   }
   async writeShardToDisk(tRec, shardBuf) {
     const shardHash = tRec.shardHash;
