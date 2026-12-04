@@ -38,6 +38,17 @@ if (!$f->result){
 $fcheckSum = $f->file->fileInfo->checkSum;
 $ftype     = $f->file->fileInfo->fileType;
 
+// The checksum comes from the network and is used below as a file name and
+// in a regular expression: accept only a plain token, never a path.  A file
+// without a checksum is still served, but never cached (see below).
+if (!$fcheckSum) {
+  $fcheckSum = null;
+}
+else if (!is_string($fcheckSum) || !preg_match('/^[A-Za-z0-9_-]{1,128}$/', $fcheckSum)) {
+  header('HTTP/1.1 502 Bad Gateway');
+  exit('FILE_INVALID: bad checksum in file record');
+}
+
 // if Browser sent ID, we check if they match
 
 
@@ -45,7 +56,7 @@ $headers = apache_request_headers();
 if (isset($headers['If-None-Match'])){ $ifmatch = $headers['If-None-Match'];} else { $ifmatch = '';}
 
 if ($fcheckSum){
-  if (preg_match("#$fcheckSum#",$ifmatch)) {
+  if (preg_match('#'.preg_quote($fcheckSum,'#').'#',$ifmatch)) {
     header('HTTP/1.1 304 Not Modified');
     exit('');
   }
@@ -60,12 +71,20 @@ $FILE->shards   = $f->file->shards;
 $FILE->checksum = $fcheckSum;
 
 $target_dir = "/var/www/repoTempFiles/downloads/";
-$tmpname    = $target_dir.$FILE->checksum.'.tmp';
-$cacheName  = str_replace('.tmp','.cache',$tmpname);
+if ($fcheckSum) {
+  $tmpname   = $target_dir.$FILE->checksum.'.tmp';
+  $cacheName = str_replace('.tmp','.cache',$tmpname);
+}
+else {
+  // No checksum means no safe cache key: every such file used to share
+  // ".tmp"/".cache", so one cached file was served for all of them.
+  $tmpname   = tempnam($target_dir,'nochk');
+  $cacheName = null;
+}
 
 // If chache has file use that instead;
 
-if (file_exists($cacheName)) {
+if ($cacheName && file_exists($cacheName)) {
   sendToBrowser($cacheName,$fcheckSum,$ftype,$fname);
   exit('');
 }
@@ -101,10 +120,23 @@ if (!file_exists($tmpname)) {
     die('File not found.');
 }
 
+// Never serve or cache a file with missing shards: the cache is keyed by the
+// checksum and is served as-is on every later request.
+if (count($tempShards) > 0) {
+  @unlink($tmpname);
+  header('HTTP/1.1 502 Bad Gateway');
+  exit('FILE_INCOMPLETE: '.count($tempShards).' of '.count($FILE->shards).' shards could not be retrieved');
+}
+
 sendToBrowser($tmpname,$fcheckSum,$ftype,$fname);
 
 // cache the file by renaming it
-rename($tmpname, $cacheName);
+if ($cacheName) {
+  rename($tmpname, $cacheName);
+}
+else {
+  unlink($tmpname);
+}
 
 
 function sendToBrowser($tmpname,$fcheckSum,$ftype,$fname){
