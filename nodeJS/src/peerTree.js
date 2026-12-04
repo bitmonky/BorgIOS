@@ -1135,7 +1135,8 @@ class MkyRouting {
          ////console.error('MkyRouting.getNodeRight():: heard', j);
          if (j.sendNodeDataResult && j.remIp == ip && reqId == j.reqId){
            clearTimeout(gtime);
-           resolve(j);
+           // An offline node has no routing table to give: callers treat null as "no node".
+           resolve(j.sendNodeDataResult === 'offline' ? null : j);
            this.net.removeListener('peerTReply', rtListen);
            this.net.removeListener('xhrFail', rtLFail);
          }
@@ -3891,8 +3892,13 @@ class MkyRouting {
          this.net.endResCX(remIp,JSON.stringify(qres));
        }
        else {
-         //console.error('MkyRouting.handleReq():: sendNodeData: ',`{"sendNodeDataResult":"offline","reqId":"${j.req.reqId}","status":${this.status},"error":${this.err}}`);
-         this.net.endResCX(remIp,`{"sendNodeDataResult":"offline","reqId":"${j.req.reqId}","status":${this.status},"error":${this.err}}`);
+         const qres = {
+           sendNodeDataResult : 'offline',
+           reqId  : j.reqId,
+           status : this.status,
+           error  : this.err
+         }
+         this.net.endResCX(remIp,JSON.stringify(qres));
        }
        return true;
      }
