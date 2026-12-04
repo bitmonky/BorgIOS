@@ -841,7 +841,7 @@ class MkyRouting {
    }
    getCronoTreeTime(){
      // Only used by cronoTreeCell cells.
-     if ((this.status == 'root' || 'this.status == online') && !this.err){
+     if ((this.status == 'root' || this.status == 'online') && !this.err){
        return {cronoTreeSystemClock : {rootTime: Date.now(),rootGeneration: this.rootGeneration}}
      }
      else {
