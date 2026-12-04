@@ -7124,7 +7124,7 @@ class PeerTreeNet extends  EventEmitter {
          return;
        }      
        if (j.req == 'bcast'){
-         if (this.rnet.myIp == j.req.remIp){
+         if (this.rnet.myIp == j.remIp){
            ////console.error('PeerTreeNet.initHandlers():: Bcast To Self Ignored::',j);
            return;
          }
