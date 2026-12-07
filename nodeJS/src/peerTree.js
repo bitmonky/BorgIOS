@@ -148,6 +148,12 @@ const verifyRootTimer     = 3500;
 const joinWaitForDropTime = 60*1000;
 const maxEndPoints        = 15;
 const endPointWatchTimer  = 5*60*1000; 
+// borgToken freshness window, see verifyLogin().  A token is accepted while
+// tokTime lies in [now - tokenMaxAge, now + tokenMaxSkew], so its replayKey
+// has to stay in loginMap at least until it falls out of that window.
+const tokenMaxAge         = 175*1000;
+const tokenMaxSkew        = 173*1000;
+const tokenPruneMargin    = 10*1000;
 
 process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0;
 
@@ -5255,9 +5261,9 @@ class PeerTreeNet extends  EventEmitter {
        return { result:false, msg:'Invalid reqTime' };
      }
 
-     // Freshness window (30 seconds)
+     // Freshness window
      const curTime = Date.now();
-     if (tokTime < curTime - 175000 || tokTime > curTime + 173000) {
+     if (tokTime < curTime - tokenMaxAge || tokTime > curTime + tokenMaxSkew) {
        return { result:false, msg:`Token expired tokTime ${tokTime} window ${curTime - tokTime}` };
      }
 
@@ -5371,25 +5377,17 @@ class PeerTreeNet extends  EventEmitter {
 
      console.log(`pruneLoginMapTimer():: pruned ${before - after} entries, kept ${after}`);
    }
-   pruneLoginMap(loginMap) {
-     // console.log(`pruneLoginMap():: loginMap`,loginMap);
-     // Convert Map → array of [replayKey, row]
-     const entries = Array.from(loginMap.entries());
-
-     // Sort newest first
-     entries.sort((a, b) => b[1].tokTime - a[1].tokTime);
-
-     const seenMUIDs = new Set();
+   pruneLoginMap(loginMap, now = Date.now()) {
+     // Drop only the replayKeys whose token verifyLogin() would reject as
+     // expired anyway.  Every key still inside the freshness window must be
+     // kept, or the same token is accepted a second time.
+     const oldest = now - tokenMaxAge - tokenPruneMargin;
      const pruned = new Map();
-
-     for (const [replayKey, row] of entries) {
-       if (!seenMUIDs.has(row.borgHUID)) {
+     for (const [replayKey, row] of loginMap) {
+       if (Number(row.tokTime) >= oldest) {
          pruned.set(replayKey, row);
-         seenMUIDs.add(row.borgHUID);
        }
-       if (pruned.size >= 50) break;
      }
-
      return pruned;
    }
    async loadLoginsFromFile() {
@@ -5411,14 +5409,14 @@ class PeerTreeNet extends  EventEmitter {
    }
    readShellsDB(){
      return new Promise((resolve) =>{
+       // Reload every token that is still inside the freshness window, so a
+       // restart does not reopen them for replay.
        const SQL = `
-         SELECT l.* FROM shellFarmer.borg_replay_log l INNER JOIN (
-         SELECT borgHUID, MAX(tokTime) AS maxTok
-         FROM shellFarmer.borg_replay_log
-         GROUP BY borgHUID
-         ) AS latest ON l.borgHUID = latest.borgHUID AND l.tokTime = latest.maxTok ORDER BY l.tokTime DESC LIMIT 50
+         SELECT replayKey, tokTime, borgHUID FROM shellFarmer.borg_replay_log
+         WHERE tokTime >= ?
          `;
-       this.db.query(SQL, (err, result,fields)=>{
+       const oldest = Date.now() - tokenMaxAge - tokenPruneMargin;
+       this.db.query(SQL, [oldest], (err, result,fields)=>{
          if (err){
            console.log(err);
            resolve([]);
