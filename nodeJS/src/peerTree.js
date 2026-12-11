@@ -148,6 +148,7 @@ const verifyRootTimer     = 3500;
 const joinWaitForDropTime = 60*1000;
 const maxEndPoints        = 15;
 const endPointWatchTimer  = 5*60*1000; 
+const ownBcastTTL         = 5*60*1000;   // how long a node remembers the ids of its own broadcasts
 
 process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0;
 
@@ -730,6 +731,7 @@ class MkyRouting {
      this.myIp       = myIp;
      this.net        = net;
      this.coldStart  = true;
+     this.ownBcasts  = new Map();   // bcastId -> send time, for broadcasts this node started
 
      this.cronoT     = new CronoTimeMgr;
      this.lastRootGenerationSeen = 0;
@@ -2449,14 +2451,31 @@ class MkyRouting {
      //rd I am new lastconsole.error(`MkyRouting.bcast():: this.r`,msg);
      const bc = {
        req     : 'bcast',
+       bcastId : crypto.randomUUID(),
        msg     : msg
      }
+     this.rememberOwnBcast(bc.bcastId);
      //console.error('MkyRouting.bcast():: Constructed ',bc);
      if (this.myIp !== this.r.rootNodeIp){
        this.net.sendMsgCX(this.r.rootNodeIp,bc);
      }
      this.forwardMsg(bc);
    }       
+   // A non-root sender sends its broadcast to root and to its own children,
+   // so root's copy comes back to it.  The id lets the sender recognise that
+   // copy; unlike the sender address it cannot be chosen by another node.
+   rememberOwnBcast(bcastId){
+     if (!this.ownBcasts) this.ownBcasts = new Map();
+     const now = Date.now();
+     for (const [id, t] of this.ownBcasts){
+       if (now - t > ownBcastTTL) this.ownBcasts.delete(id);
+       else break;   // Map keeps insertion order, so the rest are newer
+     }
+     this.ownBcasts.set(bcastId, now);
+   }
+   isOwnBcast(bcastId){
+     return !!bcastId && !!this.ownBcasts && this.ownBcasts.has(bcastId);
+   }
    // *************************************************
    // forwards 'bcast' messages down the tree
    // =================================================
@@ -7124,12 +7143,15 @@ class PeerTreeNet extends  EventEmitter {
          return;
        }      
        if (j.req == 'bcast'){
-         if (this.rnet.myIp == j.req.remIp){
-           ////console.error('PeerTreeNet.initHandlers():: Bcast To Self Ignored::',j);
-           return;
-         }
+         // Root's copy of this node's own broadcast: this node already sent it
+         // to its children, so do not send it down a second time.  The local
+         // cells still get it once, as before (chat and mail cells send with
+         // include:'self' and rely on that).
+         const ownEcho = this.rnet.isOwnBcast(j.bcastId);
          this.emit('bcastMsg',j);
-         this.rnet.forwardMsg(j);
+         if (!ownEcho){
+           this.rnet.forwardMsg(j);
+         }
          this.handleBcast(j);
          return;
        }
