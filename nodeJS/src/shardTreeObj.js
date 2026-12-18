@@ -217,10 +217,35 @@ class shardTreeCellReceptor{
             fptr    : parseInt(urlObj.searchParams.get('fptr')),
             index   : parseInt(urlObj.searchParams.get('index')),
             from    : urlObj.searchParams.get('from'),
+            borgToken : urlObj.searchParams.get('borgToken'),
             xIP     : urlObj.searchParams.getAll('xIP') // optional
           };
 
-         //console.log(`/storeShard:: req`,meta);
+          // Parse and validate borgToken (time-sensitive signed billing token)
+          let borgToken;
+          try {
+            borgToken = JSON.parse(meta.borgToken);
+          } catch (e) {
+            res.statusCode = 400;
+            return res.end('{"error":"invalid borgToken: malformed JSON"}');
+          }
+          if (!borgToken || typeof borgToken !== 'object') {
+            res.statusCode = 400;
+            return res.end('{"error":"invalid borgToken: missing or bad fields"}');
+          }
+          let j = {
+            borgToken : borgToken,
+            msg       : {
+              req : 'storeToken'
+            }
+          }
+
+          // Validate Borg Token.
+          if (this.checkBorgToken(j,res) === false){
+            return;
+          }
+
+          //console.log(`/storeShard:: req`,meta);
           // Validate required fields
           if (!meta.hashID || isNaN(meta.index)) {
             res.statusCode = 400;

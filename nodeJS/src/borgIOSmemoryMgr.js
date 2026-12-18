@@ -1842,7 +1842,8 @@ class BorgIOSmemoryMgr {
       pass    : shard.pass,
       fptr    : shard.fptr,
       index   : shard.shardIdx,
-      from    : shard.from
+      from    : shard.from,
+      borgToken : JSON.stringify(this.net.getBorgToken())
     });
 
     const endPoint = `${service.endPoint}?${params.toString()}`;
