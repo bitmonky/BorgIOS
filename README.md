@@ -1,6 +1,7 @@
 # BorgIOS
 ### Borg Internet Operating System
 **A self-organizing, self-healing distributed network operating system.**
+Comes with a built in Content Delivery Network and Shell Economy.
 
 # Current Status
 I have a seven node test network running you can access the network using the BorgHUI nodeJS client: [Available Here](https://github.com/bitmonky/borgHUI)  
