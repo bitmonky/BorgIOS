@@ -92,6 +92,7 @@ DROP TABLE IF EXISTS `tblShardFileMgr`;
   `smgrFilePath` varchar(1045) DEFAULT '',
   `smgrFilePrivate` int(11) DEFAULT NULL,
   `smgrFileShaFUID` varchar(84) DEFAULT NULL,
+  `smgrFileAccessFee` decimal(29,9) DEFAULT 0,
   PRIMARY KEY (`smgrID`),
   KEY `ndxSmgrFVersionNbr` (`smgrFVersionNbr`),
   KEY `ndxSmgrFileName` (`smgrFileName`(191)),
