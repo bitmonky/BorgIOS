@@ -116,6 +116,8 @@ class peerPaysCellReceptor{
     this.peer = peerTree;
     this.port = recPort;
     this.allow = ["127.0.0.1"];
+    this.endPoints = null;
+    this.endPointWatchTimer = 5*60*1000;
     this.readConfigFile();
     console.log('ATTACHING - cellReceptor on port'+recPort);
     console.log('GRANTING cellRecptor access to :',this.allow);
@@ -184,7 +186,11 @@ class peerPaysCellReceptor{
                 this.reqUserTransactions(j.msg,res,j.borgToken);
                 return;
               }
-	      res.end('{"netReq":"action '+j.msg.req+' not found"}');
+	      if (j.msg.req === 'selectEndPoints'){
+                this.selectEndPoints(j.msg, res)
+                return;
+              }
+              res.end('{"netReq":"action '+j.msg.req+' not found"}');
             });
           }
 	}	
@@ -200,6 +206,7 @@ class peerPaysCellReceptor{
       } 
     });
     bserver.listen(this.port);
+    this.watchEndPoints();
     console.log('peerPays Payment Receptor running on port:'+this.port);
   }
   checkBorgToken(j,res) {
@@ -214,6 +221,43 @@ class peerPaysCellReceptor{
     res.writeHead(450);
     res.end(`{"result":false,"error": "Invalid BorgToken Request Rejected","msg":"${doTry.msg}"}`);
     return false;
+  }
+  async watchEndPoints() {
+    try {
+      let maxIPs = this.peer.net.maxEndPoints;
+      if (maxIPs > this.peer.net.rnet.r.lnode) maxIPs = this.peer.net.rnet.r.lnode;
+
+      const j = { shard: { nCopys: maxIPs } };
+
+      console.log(`watchEndPoints():: fetching endpoints…`);
+
+      let IPs = await this.peer.receptorReqNodeList(j);
+
+      // results is a Map<ip, replyObject> — take the keys (the IPs)
+      const ipList = Array.from(IPs.keys());          // or [...IPs.keys()]
+      IPs = ipList.map(IP => `https://${IP}:${this.port}`);
+
+      // Store them
+      this.endPoints = [...IPs];
+
+      console.log(`watchEndPoints():: updated endpoints:`, this.endPoints);
+
+    } catch (err) {
+      console.error("watchEndPoints() error:", err);
+    }
+
+    // Schedule next update
+    setTimeout(() => this.watchEndPoints(), this.endPointWatchTimer);
+  }
+  selectEndPoints(j, res) {
+    if (!this.endPoints || this.endPoints.length === 0) {
+      return res.end(`{"result":"noEndpoints"}`);
+    }
+
+    res.end(JSON.stringify({
+      result: "listOK",
+      useReceptors: this.endPoints
+    }));
   }
   readConfigFile(){
      var conf = null;
@@ -654,7 +698,12 @@ class peerPaysObj {
   }
   handleBCast(j){
     //console.log('bcast received: ',j);
-    if (j.remIp == this.net.nIp) {return;} // ignore bcasts to self.
+    if (j.remIp == this.net.nIp && j.msg?.include !== 'self') {
+      //console.log('ignoring bcast to self',this.net.nIp,j);
+      return;
+    } else if (j.msg?.include === 'self') {
+      console.log('EXCEPTION allow bcast to self',this.net.nIp,j);
+    }
     if (!j.msg.to) {return;}
     if (j.msg.to == 'peerPayCells'){
       if (j.msg.req){
@@ -712,7 +761,8 @@ class peerPaysObj {
         reqId   : j.reqId,
         user    : j.user,
         result  : false,
-        balance : null
+        balance : null,
+        include : 'self'
      }
      var SQL = `SELECT pledToAdr,pledFromAdr,pledToBalance,pledFrBalance, pledUnixTime from pLedger  
         where (pledToAdr = '${j.user}' or pledFromAdr = '${j.user}') and pledTxStatus = 1 order by pledUnixTime desc limit 1`;
@@ -732,7 +782,7 @@ class peerPaysObj {
            qres.balance = result[0];
          }
        }
-       //console.log('sending sendUserBalanceRes :',qres);
+       console.log('sending sendUserBalanceRes :',qres);
        this.net.sendReply(remIp,qres);
      });
   }
@@ -741,7 +791,8 @@ class peerPaysObj {
         req          : 'sendUserTransactionRes',
         reqId        : j.reqId,
         result       : false,
-        transactions : null
+        transactions : null,
+        include      : 'self'
      }
      var SQL = `SELECT * from pLedger
         where (pledToAdr = '${j.user}' or pledFromAdr = '${j.user}') and pledTxStatus = 1 order by pledUnixTime desc `;
@@ -960,7 +1011,7 @@ class peerPaysObj {
       const maxIP = j.repo.nCopys;
       var   IPs = [];
       const gtime = setTimeout( ()=>{
-        console.log('Send Node List Request Timeout:');
+        console.log('getActivePayerList():: Request Timeout:');
         this.net.removeListener('mkyReply', mkyReply);
         resolve(IPs);
       },7*1000);
@@ -1002,12 +1053,11 @@ class peerPaysObj {
   receptorReqNodeList(j){
     return new Promise( (resolve,reject)=>{
       var mkyReply = null;
-      const maxIP = availTranNodes; //j.trans.payment.nCopies;
-      console.log('receptorReqNodeList::',j.trans);
+      const maxIP = availTranNodes; 
       var results = new Map();
       
       const gtime = setTimeout( ()=>{
-        console.log('Send Node List Request Timeout:');
+        console.log('Send Node List Request Timeout:',j,results);
         this.net.removeListener('mkyReply', mkyReply);
         resolve(results);
       },3*1000);
@@ -1184,8 +1234,9 @@ class peerPaysObj {
         to    : 'peerPayCells',
         req   : 'sendUserBalance',
         reqId : reqId,
-        user  : reqAdr
-      }
+        user  : reqAdr,
+        include  : 'self'  
+    }
 
       console.log('bcasting request: ',req);
       this.net.broadcast(req);
@@ -1263,7 +1314,8 @@ class peerPaysObj {
         to    : 'peerPayCells',
         req   : 'sendUserTransactions',
         reqId : reqId,
-        user  : reqAdr
+        user  : reqAdr,
+        include  : 'self'
       };
 
       this.net.broadcast(req);
@@ -1272,7 +1324,7 @@ class peerPaysObj {
 
       const mkyReply = (r) => {
         if (r.req === 'sendUserTransactionRes' && r.reqId === reqId && r.result) {
-
+          console.log(`XXX-sendUserTransactionRes`,r.remIp,availTranNodes);
           nres += 1;
 
           for (const trans of r.transactions) {
@@ -1297,7 +1349,7 @@ class peerPaysObj {
             }
           }
 
-          if (nres >= availTranNodes) {
+          if (nres > availTranNodes) {
             clearTimeout(gtime);
             this.net.removeListener('mkyReply', mkyReply);
             uTrans.result = true;
