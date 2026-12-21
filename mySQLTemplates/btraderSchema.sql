@@ -1,7 +1,7 @@
  CREATE TABLE `tblmrkBuyOrder` (
   `mborID` bigint(20) NOT NULL AUTO_INCREMENT,
   `mborTranId` binary(16) DEFAULT NULL,
-  `mborUID` bigint(20) DEFAULT NULL,
+  `mborUID` varchar(64) DEFAULT NULL,
   `mborAmt` decimal(29,9) DEFAULT NULL,
   `mborDate` datetime DEFAULT NULL,
   `mborFilled` datetime DEFAULT NULL,
@@ -32,7 +32,7 @@
 CREATE TABLE `tblmrkSellOrder` (
   `msorID` bigint(20) NOT NULL AUTO_INCREMENT,
   `msorTranId` binary(16) DEFAULT NULL,
-  `msorUID` bigint(20) DEFAULT NULL,
+  `msorUID` varchar(64) DEFAULT NULL,
   `msorAmtGP` decimal(29,9) DEFAULT NULL,
   `msorDate` datetime DEFAULT NULL,
   `msorAlocByBID` bigint(20) DEFAULT NULL,

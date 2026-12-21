@@ -8,18 +8,29 @@ const {MkyWebConsole}     = require('./networkWebConsole.js');
 
 const db = require('./btraderDB');
 const crypto = require('crypto');
+const {
+  parseUnits,
+  unitsToString,
+  toFixed9,
+  mulUnits,
+  divUnits,
+  samePair,
+  orderId,
+  orderUid,
+  orderPrice,
+  orderAmount,
+  orderFilled,
+  sortBuys,
+  sortSells,
+  publicOrder,
+  matchBuyAgainstBook
+} = require('./btraderCore.js');
 
 class MsgObj {
   constructor(obj) {
     Object.assign(this, obj);
   }
 }
-
-// ---------------------------------------------------------
-// Deterministic Decimal Math (9 decimal fixed precision)
-// ---------------------------------------------------------
-const D = (x) => BigInt(Math.round(Number(x) * 1e9));
-const U = (x) => (Number(x) / 1e9).toFixed(9);
 
 function toMySQLDate(ms) {
   return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
@@ -58,114 +69,12 @@ function randomUuidBin() {
   return uuidToBin(crypto.randomUUID());
 }
 
-// ---------------------------------------------------------
-// Matching Engine (pure, deterministic, no side effects)
-// ---------------------------------------------------------
-const Decimal = require('decimal.js');
-
-function matchBuyAgainstBook(buy, sells) {
-
-  // Convert buy fields to Decimal
-  const buyMaxPrice       = new Decimal(buy.mborMax);
-  buy.mborAmt             = new Decimal(buy.mborAmt);
-  buy.mborFillAmt         = new Decimal(buy.mborFillAmt);
-  let   buyFillAmt        = buy.mborAmt.minus(buy.mborFillAmt);
-  let   buyRemainingAmt   = buyFillAmt;
-  let   buyFilledDate     = null;
-
-  const updatedSells = [];
-  const fills = [];
-
-  // Iterate through sells in price-time priority
-  for (const sell of sells) {
-
-    // Convert sell fields to Decimal
-    const sellMinPrice  = new Decimal(sell.msorMin);
-    const sellOrigAmt   = new Decimal(sell.msorAmtGP);
-    sell.msorAllocated  = new Decimal(sell.msorAllocated);
-
-    let sellRemaining = sellOrigAmt.minus(sell.msorAllocated);
-
-    console.log(`matchBuyAgainstBook():: buy vs sell:`,buy,sell);
-    console.log(`matchBuyAgainstBook():: remaining to buy:`,buyRemainingAmt, `of: ${buy.mborAmt}`);
-    console.log(`matchBuyAgainstBook():: seller has : ${sellRemaining} to sell`);
-    // Stop if buy is fully consumed
-    if (buyRemainingAmt.lte(0)) {
-      console.log(`matchBuyAgainstBook():: remaining to buy:`,buyRemainingAmt, `of: ${buy.msorAmtGP} BREAK`);      
-      break;
-    }
-    // Price check: buy must meet or exceed sell
-    console.log(`matchBuyAgainstBook():: buyMaxPrice: ${buyMaxPrice}, sellMinPrice: ${sellMinPrice}`);
-    if (buyMaxPrice.lt(sellMinPrice)) {
-      updatedSells.push(sell);
-      continue;
-    }
-
-    // Compute how much base the buy can afford at this price
-    const buyAvailable = Decimal.min(sellRemaining,buyRemainingAmt); 
-
-    console.log(`matchBuyAgainstBook():: can buy: min(${sellRemaining},${buyRemainingAmt}) at price: ${buyMaxPrice} = `,buyAvailable);
-    
-    // Fill amount = min(sellRemainingBase, buyAffordableBase)
-    const fillAmt  = Decimal.min(sellRemaining, buyRemainingAmt);
-
-    console.log(`matchBuyAgainstBook():: mborFillAmt is `,fillAmt);
-
-    // If no fill possible, continue
-    if (fillAmt.lte(0)) {
-      updatedSells.push(sell);
-      continue;
-    }
-
-    // Quote spent = base * price
-    const fillPrice = buyMaxPrice;
-    
-    console.log(`matchBuyAgainstBook():: filledAmt is `,fillAmt, `price:`,fillPrice);    
-
-    // Update remaining amounts
-    buyRemainingAmt    = buyRemainingAmt.minus(fillAmt);
-    sellRemaining      = sellRemaining.minus(fillAmt);
-    let totalSold      = sellOrigAmt.minus(sellRemaining);
-    buyFilledDate      = buyRemainingAmt.lte(0) ? new Date(Date.now()) : null;
-
-    console.log(`buyRemainingAmt: ${buyRemainingAmt},sellRemaining: ${sellRemaining},totalSold: ${totalSold}, buyFilledDate: ${ buyFilledDate}`);  
-
-    // Record fill
-    fills.push({
-      buyId            : buy.mborTranId,
-      sellId           : sell.msorTranId,
-      price            : sellMinPrice.toString(),  
-      baseAmt          : fillAmt.toString(),
-      quoteAmt         : fillPrice.toString(),
-      newBuyRemaining  : buyRemainingAmt.toString(),
-      newSellRemaining : sellRemaining.toString(),
-      buyFilledAmt     : fillAmt.toString(),
-      buyFilled        : buyFilledDate,
-      sellFilledAmt    : totalSold.toString(),
-      sellFilled       : totalSold.gte(sellOrigAmt) ? new Date(Date.now()) : null  
-    });
-
-    // Update sell object for return
-    updatedSells.push({
-      ...sell,
-      msorAllocated : sellRemaining.toString(),
-      filledAmt     : totalSold.toString(),
-      msorFilled    : totalSold.gte(sellOrigAmt) ? new Date(Date.now()) : null  
-    });
-  }
-  // Updated buy object
-  const updatedBuy = {
-    ...buy,
-    mborFillAmt : buyRemainingAmt.toString(),
-    mborFilled  : buyFilledDate
-  };
-
-  return {
-    updatedBuy,
-    updatedSells,
-    fills
-  };
+function sendJSON(res, status, payload) {
+  if (res.writableEnded) return;
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(payload));
 }
+
 // ---------------------------------------------------------
 // Organism Object
 // ---------------------------------------------------------
@@ -181,52 +90,71 @@ class BTraderOrganObj {
 
     this.receptor  = null;
     this.db        = db.getConnection();
+    this.buys      = [];
+    this.sells     = [];
     this.ordBookStatus = 'startup';
-    this.ordBookStart();
+    this.ordBookReady = this.ordBookStart();
     //setTimeout(()=> {this.testSendFile();},10*1000);
-    // GET ORDER BOOK
-    this.loadOrderBookFromSQL();
   }
 
   attachReceptor(inReceptor) {
     this.receptor = inReceptor;
   }
+  query(sql, params = []) {
+    return new Promise((resolve, reject) => {
+      this.db.query(sql, params, (err, rows) => err ? reject(err) : resolve(rows));
+    });
+  }
   async loadOrderBookFromSQL() {
+    const [buys, sells] = await Promise.all([
+      this.query(`
+        SELECT mborID,mborTranId,mborUID,mborToken,mborCurrency,mborMax,mborAmt,mborFillAmt,mborFilled
+        FROM tblmrkBuyOrder
+        WHERE mborFilled IS NULL AND mborTradeCanceled IS NULL
+        ORDER BY mborID ASC
+      `),
+      this.query(`
+        SELECT msorID,msorTranId,msorUID,msorToken,msorCurrency,msorMin,msorAmtGP,msorAllocated,msorFilled
+        FROM tblmrkSellOrder
+        WHERE msorFilled IS NULL AND msorTradeCanceled IS NULL
+        ORDER BY msorID ASC
+      `)
+    ]);
 
-    this.db.query(`
-      SELECT mborID,mborTranId, mborUID, mborToken,mborMax, mborAmt, mborFillAmt, mborFilled FROM tblmrkBuyOrder
-      WHERE mborFilled IS NULL AND mborTradeCanceled IS NULL
-      ORDER BY mborID ASC
-    `, (err, rows) => {
-      if (err) return console.error("SQL load buys error:", err);
-      this.buys = rows;
-      this.buys.forEach((buy) => {buy.mborTranId = binToUuid(buy.mborTranId);});
-      console.log(`loadOrderBookFromSQL():: buy orders `,this.buys);
-    });
-
-    this.db.query(`
-      SELECT msorID,msorTranId, msorUID, msorToken, msorMin, msorAmtGP, msorAllocated, msorFilled FROM tblmrkSellOrder
-      WHERE msorFilled IS NULL AND msorTradeCanceled IS NULL
-      ORDER BY msorID ASC
-    `, (err, rows) => {
-      if (err) return console.error("SQL load sells error:", err);
-      this.sells = rows;
-      this.sells.forEach((sell) => {sell.msorTranId = binToUuid(sell.msorTranId);});
-      console.log(`loadOrderBookFromSQL():: sell orders `,this.sells);
-    });
-   
+    this.buys = buys.map((buy) => ({
+      ...buy,
+      mborTranId : binToUuid(buy.mborTranId),
+      mborMax    : toFixed9(buy.mborMax, 'buy price'),
+      mborAmt    : toFixed9(buy.mborAmt, 'buy amount'),
+      mborFillAmt: toFixed9(buy.mborFillAmt || '0', 'buy filled amount'),
+      mborCurrency: buy.mborCurrency || ''
+    }));
+    this.sells = sells.map((sell) => ({
+      ...sell,
+      msorTranId : binToUuid(sell.msorTranId),
+      msorMin    : toFixed9(sell.msorMin, 'sell price'),
+      msorAmtGP  : toFixed9(sell.msorAmtGP, 'sell amount'),
+      msorAllocated: toFixed9(sell.msorAllocated || '0', 'sell filled amount'),
+      msorCurrency: sell.msorCurrency || ''
+    }));
+    console.log(`loadOrderBookFromSQL():: loaded ${this.buys.length} buys and ${this.sells.length} sells`);
   }
   async ordBookStart(){
     console.log(`BTraderOrganObj.ordBookStart():: starting`);
-    if (this.net.rnet.r.lnode === 1 || 1==1){
+    try {
+      await this.loadOrderBookFromSQL();
       this.ordBookStatus = 'ready';
-      return;
+      return true;
     }
-
-    let doTry = await this.requestSnapshotFromPeer();
-    if (doTry.result === 'OK') {
-      this.applyOrderBookSnapshot(doTry.snapshot);
+    catch (err) {
+      console.error('ordBookStart():: unable to load order book:', err);
+      this.ordBookStatus = 'error';
+      return false;
     }
+  }
+  async waitUntilReady() {
+    if (this.ordBookReady) await this.ordBookReady;
+    if (this.ordBookStatus !== 'ready') throw new Error('Order book is not ready');
   }
   applyOrderBookSnapshot(snapshot) {
 
@@ -243,26 +171,31 @@ class BTraderOrganObj {
   // Broadcast handler (future: market events)
   // ---------------------------------------------------------
   async handleBCast(j) {
-    let remIp = j.remIp;
+    const m = j.msg || j;
+    const remIp = j.remIp;
+    const payload = { ...m, remIp, reqId: j.reqId || m.reqId };
     console.log('handleBCast():: j',j);
-    switch (j.msg.req) {
+    switch (m.req) {
       case 'sendNodeList':
-        return this.doPow(j.msg,j.remIp);
+        return this.doPow(m, remIp);
       
       case 'stopNodeGenIP':
-        return this.doPowStop(j.remIp);
+        return this.doPowStop(remIp);
 
       case 'placeBuyOrder':
-        return await this.handlePlaceBuy(remIp, j);
+        return await this.handlePlaceBuy(remIp, payload);
 
       case 'placeSellOrder':
-        return await this.handlePlaceSell(remIp, j);
+        return await this.handlePlaceSell(remIp, payload);
 
       case 'matchNow':
-        return await this.handleMatchNow(remIp, j);
+        return await this.matchNow(m.token, m.currency);
 
       case 'applyMatchResults':
-        return await this.handleApplyMatchResults(remIp, j);
+        return await this.handleApplyMatchResults(remIp, payload);
+
+      case 'cancelOrder':
+        return await this.handleCancelOrderBCast(remIp, payload);
 
       default:
         return false;
@@ -366,43 +299,76 @@ class BTraderOrganObj {
   // BUY ORDER
   // ---------------------------------------------------------
   async doHandlePlaceBuy(j){
-    const { userId, token, maxPrice, quoteAmt } = j.data;
-    const order = {
-      mborID         : this.buys.length + 1,
-      mborTranId     : crypto.randomUUID(), 
-      mborUID        : userId,
-      mborToken      : token,
-      mborMax        : new Decimal(maxPrice),
-      mborAmt        : new Decimal(quoteAmt),
-      mborFillAmt    : new Decimal("0.000000000"),
-      mborFilled     : null,
-    };
-    let msg = {
-      req      : 'handlePlaceBuy',
-      response : 'handlePlaceBuyResult',
-      order    : order
-    }
-    console.log(`doHandlePlaceBuy():: bcasting: `,msg);
+    try {
+      await this.waitUntilReady();
+      const { userId, token, currency, maxPrice, quoteAmt } = j.data || {};
+      if (!userId || !token || !currency) throw new Error('userId, token and currency are required');
 
-    let doTry = await this.net.bcastMgr.getReplies(msg);
-    if (doTry.result === 'OK' || doTry.result === 'NOBODY') {
-      await this.handlePlaceBuy('localhost',msg);
-      await this.matchNow();
-      return true;
+      const priceUnits = parseUnits(maxPrice, 'maxPrice');
+      if (priceUnits <= 0n) throw new Error('maxPrice must be greater than zero');
+
+      // `baseQty` is the canonical field.  Keep accepting quoteAmt from older
+      // clients and derive the base quantity at the limit price.
+      let baseUnits = j.data.baseQty !== undefined
+        ? parseUnits(j.data.baseQty, 'baseQty')
+        : divUnits(parseUnits(quoteAmt, 'quoteAmt'), priceUnits);
+      if (baseUnits <= 0n) throw new Error('baseQty must be greater than zero');
+
+      const order = {
+        mborTranId   : crypto.randomUUID(),
+        mborUID      : userId,
+        mborToken    : token,
+        mborCurrency : currency,
+        mborMax      : unitsToString(priceUnits),
+        mborAmt      : unitsToString(baseUnits),
+        mborFillAmt  : '0.000000000',
+        mborFilled   : null
+      };
+      const msg = {
+        req      : 'placeBuyOrder',
+        response : 'placeBuyOrderResult',
+        order
+      };
+      console.log(`doHandlePlaceBuy():: bcasting: `, msg);
+
+      const doTry = await this.net.bcastMgr.getReplies(msg);
+      if (!doTry || (doTry.result !== 'OK' && doTry.result !== 'NOBODY')) {
+        return { ok: false, error: 'ORDER_BROADCAST_FAILED' };
+      }
+
+      const local = await this.handlePlaceBuy('localhost', msg);
+      if (!local || local.result !== 'OK') {
+        return { ok: false, error: (local && local.error) || 'SQL_INSERT_FAILED' };
+      }
+
+      await this.matchNow(token, currency);
+      return { ok: true, result: true, orderId: order.mborTranId };
     }
-    else {
-      // broadcast backout transaction... doTry.reqId;
-      return false;
+    catch (err) {
+      console.error('doHandlePlaceBuy():: ', err);
+      return { ok: false, result: false, error: err.message };
     }
   }
   async handlePlaceBuy(remIp, j) {
     const o = j.order;
+    const reqId = j.reqId || (j.msg && j.msg.reqId);
 
     // 1. Insert into SQL (with error handling)
     const sql = `
-      INSERT INTO tblmrkBuyOrder (mborTranId,mborUID, mborToken, mborMax, mborAmt,mborDate,mborFillAmt) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+      INSERT INTO tblmrkBuyOrder
+        (mborTranId,mborUID,mborToken,mborCurrency,mborMax,mborAmt,mborDate,mborFillAmt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
-    const params = [uuidToBin(o.mborTranId),o.mborUID, o.mborToken,o.mborMax, o.mborAmt,toMySQLDate(Date.now()),o.mborFillAmt ];
+    const params = [
+      uuidToBin(o.mborTranId),
+      o.mborUID,
+      o.mborToken,
+      o.mborCurrency,
+      toFixed9(o.mborMax, 'buy price'),
+      toFixed9(o.mborAmt, 'buy amount'),
+      toMySQLDate(Date.now()),
+      toFixed9(o.mborFillAmt || '0', 'buy filled amount')
+    ];
     console.log(`handlePlaceBuy():: `,sql,params);
     let insertId = null;
 
@@ -420,33 +386,39 @@ class BTraderOrganObj {
       // Remote peer → send FAIL reply
       if (remIp !== 'localhost') {
         const reply = {
-          reqId: j.reqId,
+          reqId,
           response: 'placeBuyOrderResult',
           result: 'FAIL',
           error: 'SQL_INSERT_FAILED'
         };
         this.net.sendReply(remIp, reply);
       }
-      return false;
+      return { result: 'FAIL', error: 'SQL_INSERT_FAILED' };
     }
 
     // 2. SQL succeeded → update order ID
-    o.msorID = insertId;
+    o.mborID = insertId;
 
     // 3. Update in-memory order book
-    this.buys.push(o);
+    this.buys.push({
+      ...o,
+      mborMax    : toFixed9(o.mborMax, 'buy price'),
+      mborAmt    : toFixed9(o.mborAmt, 'buy amount'),
+      mborFillAmt: toFixed9(o.mborFillAmt || '0', 'buy filled amount'),
+      mborCurrency: o.mborCurrency || ''
+    });
 
     // 4. Local initiator does not send reply
     if (remIp === 'localhost') {
-      return 'OK';
+      return { result: 'OK', orderId: o.mborTranId };
     }
 
     // Remote peer → send success reply
     const reply = {
-      reqId: j.reqId,
+      reqId,
       response: 'placeBuyOrderResult',
       result: 'OK',
-      jsonResData: { orderId: o.msorTranId }
+      jsonResData: { orderId: o.mborTranId }
     };
 
     this.net.sendReply(remIp, reply);
@@ -457,41 +429,69 @@ class BTraderOrganObj {
   // SELL ORDER
   // ---------------------------------------------------------
   async doHandlePlaceSell(j) {
-    const { userId, token, minPrice, baseQty } = j.data;
+    try {
+      await this.waitUntilReady();
+      const { userId, token, currency, minPrice, baseQty } = j.data || {};
+      if (!userId || !token || !currency) throw new Error('userId, token and currency are required');
 
-    const order = {
-      msorID        : this.sells.length + 1,
-      msorTranId    : crypto.randomUUID(),
-      msorUID       : userId,
-      msorToken     : token,
-      msorMin       : minPrice,
-      msorAmtGP     : baseQty,
-      msorAllocated : "0.000000000",
-      msorFilled    : null
-    };
+      const priceUnits = parseUnits(minPrice, 'minPrice');
+      const baseUnits  = parseUnits(baseQty, 'baseQty');
+      if (priceUnits <= 0n) throw new Error('minPrice must be greater than zero');
+      if (baseUnits <= 0n) throw new Error('baseQty must be greater than zero');
 
-    let msg = {
-      req      : 'handlePlaceSell',
-      response : 'handlePlaceSellResult',
-      order    : order
+      const order = {
+        msorTranId    : crypto.randomUUID(),
+        msorUID       : userId,
+        msorToken     : token,
+        msorCurrency  : currency,
+        msorMin       : unitsToString(priceUnits),
+        msorAmtGP     : unitsToString(baseUnits),
+        msorAllocated : '0.000000000',
+        msorFilled    : null
+      };
+      const msg = {
+        req      : 'placeSellOrder',
+        response : 'placeSellOrderResult',
+        order
+      };
+
+      const doTry = await this.net.bcastMgr.getReplies(msg);
+      if (!doTry || (doTry.result !== 'OK' && doTry.result !== 'NOBODY')) {
+        return { ok: false, error: 'ORDER_BROADCAST_FAILED' };
+      }
+
+      const local = await this.handlePlaceSell('localhost', msg);
+      if (!local || local.result !== 'OK') {
+        return { ok: false, error: (local && local.error) || 'SQL_INSERT_FAILED' };
+      }
+      await this.matchNow(token, currency);
+      return { ok: true, result: true, orderId: order.msorTranId };
     }
-    let doTry = await this.net.bcastMgr.getReplies(msg);
-    if (doTry.result === 'OK' || doTry.result === 'NOBODY') {
-      await this.handlePlaceSell('localhost',msg);
-      return true;
-    }
-    else {
-      // broadcast backout transaction... doTry.reqId;
-      return false;
+    catch (err) {
+      console.error('doHandlePlaceSell():: ', err);
+      return { ok: false, result: false, error: err.message };
     }
   }
   async handlePlaceSell(remIp, j) {
     const o = j.order;
+    const reqId = j.reqId || (j.msg && j.msg.reqId);
 
     // 1. Insert into SQL (with error handling)
-    const sql = `INSERT INTO tblmrkSellOrder (msorTranId,msorUID, msorToken, msorMin, msorAmtGP,msorAllocated,msorDate) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+    const sql = `
+      INSERT INTO tblmrkSellOrder
+        (msorTranId,msorUID,msorToken,msorCurrency,msorMin,msorAmtGP,msorAllocated,msorDate)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
-    const params = [uuidToBin(o.msorTranId),o.msorUID,o.msorToken, o.msorMin,o.msorAmtGP,o.msorAllocated,toMySQLDate(Date.now())];
+    const params = [
+      uuidToBin(o.msorTranId),
+      o.msorUID,
+      o.msorToken,
+      o.msorCurrency,
+      toFixed9(o.msorMin, 'sell price'),
+      toFixed9(o.msorAmtGP, 'sell amount'),
+      toFixed9(o.msorAllocated || '0', 'sell filled amount'),
+      toMySQLDate(Date.now())
+    ];
 
     console.log(`handlePlaceSell():: `,sql,params);
 
@@ -511,33 +511,39 @@ class BTraderOrganObj {
       // Remote peer → send FAIL reply
       if (remIp !== 'localhost') {
         const reply = {
-          reqId: j.reqId,
+          reqId,
           response: 'placeSellOrderResult',
           result: 'FAIL',
           error: 'SQL_INSERT_FAILED'
         };
         this.net.sendReply(remIp, reply);
       }
-      return false;
+      return { result: 'FAIL', error: 'SQL_INSERT_FAILED' };
     }
 
     // 2. SQL succeeded → update order ID
     o.msorID = insertId;
 
     // 3. Update in-memory order book
-    this.sells.push(o);
+    this.sells.push({
+      ...o,
+      msorMin       : toFixed9(o.msorMin, 'sell price'),
+      msorAmtGP     : toFixed9(o.msorAmtGP, 'sell amount'),
+      msorAllocated : toFixed9(o.msorAllocated || '0', 'sell filled amount'),
+      msorCurrency  : o.msorCurrency || ''
+    });
 
     // 4. Local initiator does not send reply
     if (remIp === 'localhost') {
-      return 'OK';
+      return { result: 'OK', orderId: o.msorTranId };
     }
 
     // Remote peer → send success reply
     const reply = {
-      reqId: j.reqId,
+      reqId,
       response: 'placeSellOrderResult',
       result: 'OK',
-      jsonResData: { orderId: o.msorID }
+      jsonResData: { orderId: o.msorTranId }
     };
 
     this.net.sendReply(remIp, reply);
@@ -547,63 +553,70 @@ class BTraderOrganObj {
   // ---------------------------------------------------------
   // MATCHING TRIGGER
   // ---------------------------------------------------------
-  async matchNow() {
-    console.log(`matchNow():: Begin `);
+  async matchNow(token = null, currency = null) {
+    console.log(`matchNow():: Begin`);
     // Prevent matching during rejoin
-    if (this.ordBookStatus !== 'ready') {
-      console.log("Skipping match — node still synchronizing");
-      return false;
+    await this.waitUntilReady();
+
+    let pairs;
+    if (token && currency) {
+      pairs = [[token, currency]];
+    }
+    else {
+      const seen = new Set();
+      pairs = [];
+      for (const buy of this.buys) {
+        const key = `${buy.mborToken}\u0000${buy.mborCurrency || ''}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          pairs.push([buy.mborToken, buy.mborCurrency || '']);
+        }
+      }
     }
 
-    console.log(`matchNow():: Buys `,this.buys);
-    // Find next buy order to match
-    const buy = this.buys.find(b => !b.filled);
-    if (!buy) return false;
+    const allFills = [];
+    for (const [pairToken, pairCurrency] of pairs) {
+      const buys = sortBuys(this.buys.filter(o => samePair(o, 'buy', pairToken, pairCurrency)));
+      let sells = sortSells(this.sells.filter(o => samePair(o, 'sell', pairToken, pairCurrency)));
 
-     console.log(`matchNow():: Sells `,this.sells);
-     const sells = this.sells.filter(s => !s.filled);
-
-    // Run deterministic matching engine
-    const result = matchBuyAgainstBook(buy, sells);
-
-    console.log(`matchNow():: post match buy   `,buy);
-    console.log(`matchNow():: post match sells `,sells);
-    console.log(`matchNow():: post match result`,result);
-
-    if (!result || result.fills.length === 0) {
-      return true; // nothing to match
+      for (const buy of buys) {
+        if (orderFilled(buy, 'buy') >= orderAmount(buy, 'buy')) continue;
+        const result = matchBuyAgainstBook(buy, sells);
+        sells = result.updatedSells;
+        if (result.fills.length > 0) allFills.push(...result.fills);
+      }
     }
+
+    if (allFills.length === 0) return { matched: 0, fills: [] };
 
     // Apply fills to SQL + memory
-    const ok = await this.applyMatchResultsSQL(result);
+    const ok = await this.applyMatchResultsSQL({ fills: allFills });
     if (!ok) {
-      console.error("SQL error applying match results");
-      return false;
+      console.error('SQL error applying match results');
+      return { matched: 0, fills: [], error: 'SQL_MATCH_FAILED' };
     }
 
-    // Broadcast results to other nodes
+    // Broadcast results to other nodes.  The local database is already the
+    // source of truth, so keep the local in-memory book in sync even if a
+    // peer acknowledgement is unavailable.
     const msg = {
       req      : 'applyMatchResults',
       response : 'applyMatchResultsResult',
-      result   : result 
+      result   : { fills: allFills }
     };
-
-    const doTry = await this.net.bcastMgr.getReplies(msg);
-
-    if (doTry.result === 'OK' || doTry.result === 'NOBODY') {
-      // Apply locally (initiator)
-      this.applyMatchResultsLocal(result);
-      return true;
+    try {
+      await this.net.bcastMgr.getReplies(msg);
     }
-
-    // TODO: rollback broadcast
-    return false;
+    catch (err) {
+      console.error('matchNow():: broadcast failed:', err);
+    }
+    this.applyMatchResultsLocal(allFills);
+    return { matched: allFills.length, fills: allFills };
   }
   async handleApplyMatchResults(remIp, j) {
-    const result = j.result;
-
+    const result = j.result || (j.msg && j.msg.result);
     const reply = {
-      reqId: j.reqId,
+      reqId: j.reqId || (j.msg && j.msg.reqId),
       response: 'applyMatchResultsResult',
       result: 'OK'
     };
@@ -614,46 +627,16 @@ class BTraderOrganObj {
       reply.result = 'FAIL_MATCH_SQL';
     }
     else {
-
       // Apply to memory
       this.applyMatchResultsLocal(result);
-
       if (remIp === 'localhost') return 'OK';
     }
 
     this.net.sendReply(remIp, reply);
     return true;
   }
-  async handleMatchNow(remIp, j) {
-    const fills = [];
-
-    for (let i = 0; i < this.buys.length; i++) {
-      const buy = this.buys[i];
-      if (buy.filled) continue;
-
-      const result = matchBuyAgainstBook(buy, this.sells);
-
-      this.buys[i] = result.updatedBuy;
-      this.sells = result.updatedSells;
-      fills.push(...result.fills);
-    }
-
-    const reply = {
-      reqId: j.reqId,
-      response: 'matchNowResult',
-      result: 'OK',
-      jsonResData: { fills }
-    };
-    
-    if (remIp === 'localhost'){
-      return true;
-    } else {
-      this.net.sendReply(remIp, reply);
-      return true;
-    }
-  }
   async applyMatchResultsSQL(result) {
-    const fills = result.fills;
+    const fills = Array.isArray(result) ? result : (result && result.fills) || [];
     console.log(`applyMatchResultsSQL():: Begin`, fills.length);
     return new Promise((resolve) => {
 
@@ -669,13 +652,29 @@ class BTraderOrganObj {
 
               // Fill log insert
               await new Promise((res, rej) => {
-                conn.query(`INSERT INTO tblmrkFillsLog (mflgTranId,mflgBTranId, mflgSTranId, mflgPrice, mflgAmtGP, mflgDate) VALUES (?, ?, ?, ?, ?, ?)`,
-                [randomUuidBin(),uuidToBin(f.buyId), uuidToBin(f.sellId), f.price,f.buyFilledAmt, new Date(Date.now())], (err) => err ? rej(err) : res());
+                conn.query(
+                  `INSERT INTO tblmrkFillsLog
+                    (mflgTranId,mflgBTranId,mflgSTranId,mflgPrice,mflgAmtGP,mflgDate,mflgComplete,mflgCurrency,mflgToken,mflgPaymentAmt)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                  [
+                    randomUuidBin(),
+                    uuidToBin(f.buyId),
+                    uuidToBin(f.sellId),
+                    f.price,
+                    f.baseAmt,
+                    new Date(Date.now()),
+                    f.buyFilled || null,
+                    f.currency || '',
+                    f.token || '',
+                    f.quoteAmt
+                  ],
+                  (err) => err ? rej(err) : res()
+                );
               });
 
               // BUY update
               await new Promise((res, rej) => {
-                conn.query(`UPDATE tblmrkBuyOrder SET mborFillAmt = mborAmt - ?, mborFilled = ? WHERE mborTranId = ?`,
+                conn.query(`UPDATE tblmrkBuyOrder SET mborFillAmt = mborAmt - ?, mborFilled = ? WHERE mborTranId = ? AND mborTradeCanceled IS NULL`,
                 [f.newBuyRemaining, f.buyFilled, uuidToBin(f.buyId) ], (err) => err ? rej(err) : res());
               });
 
@@ -704,7 +703,7 @@ class BTraderOrganObj {
 
               // SELL update
               await new Promise((res, rej) => {
-                conn.query(`UPDATE tblmrkSellOrder SET msorFilled = ?, msorAllocated = msorAmtGP - ? WHERE msorTranId = ?`,
+                conn.query(`UPDATE tblmrkSellOrder SET msorFilled = ?, msorAllocated = msorAmtGP - ? WHERE msorTranId = ? AND msorTradeCanceled IS NULL`,
                 [f.sellFilled, f.newSellRemaining, uuidToBin(f.sellId) ], (err) => err ? rej(err) : res());
               });
 
@@ -732,19 +731,20 @@ class BTraderOrganObj {
     }); // Promise
   }
   applyMatchResultsLocal(result) {
-    const fills = result.fills;
+    const fills = Array.isArray(result) ? result : (result && result.fills) || [];
 
     for (const f of fills) {
 
       const buyIndex = this.buys.findIndex(b => b.mborTranId === f.buyId);
       if (buyIndex !== -1) {
         const buy = this.buys[buyIndex];
-
-        buy.mborFillAmt = f.buyFilledAmt;
+        const remaining = parseUnits(f.newBuyRemaining, 'remaining buy amount');
+        const amount = parseUnits(buy.mborAmt, 'buy amount');
+        buy.mborFillAmt = unitsToString(amount - remaining);
         buy.mborFilled  = f.buyFilled;
 
         // REMOVE BUY IF FILLED
-        if (buy.mborFilled !== null) {
+        if (buy.mborFilled !== null || remaining === 0n) {
           this.buys.splice(buyIndex, 1);
         }
       }
@@ -752,18 +752,227 @@ class BTraderOrganObj {
       const sellIndex = this.sells.findIndex(s => s.msorTranId === f.sellId);
       if (sellIndex !== -1) {
         const sell = this.sells[sellIndex];
-
-        sell.msorAllocated = f.sellFilledAmt;
+        const remaining = parseUnits(f.newSellRemaining, 'remaining sell amount');
+        const amount = parseUnits(sell.msorAmtGP, 'sell amount');
+        sell.msorAllocated = unitsToString(amount - remaining);
         sell.msorFilled    = f.sellFilled;
 
         // REMOVE SELL IF FILLED
-        if (sell.msorFilled !== null) {
+        if (sell.msorFilled !== null || remaining === 0n) {
           this.sells.splice(sellIndex, 1);
         }
       }
     }
 
     console.log(`applyMatchResultsLocal() updated order book`, this.buys, this.sells);
+  }
+
+  // ---------------------------------------------------------
+  // QUERIES + CANCELLATION
+  // ---------------------------------------------------------
+  async _lastTradePrice(token, currency) {
+    try {
+      const rows = await this.query(
+        `SELECT mflgPrice FROM tblmrkFillsLog
+         WHERE mflgToken = ? AND mflgCurrency = ?
+         ORDER BY mflgID DESC LIMIT 1`,
+        [token, currency]
+      );
+      return rows && rows[0] ? toFixed9(rows[0].mflgPrice, 'last price') : '0.000000000';
+    }
+    catch (err) {
+      console.error('_lastTradePrice():: ', err);
+      return '0.000000000';
+    }
+  }
+  _orderPairFilter(data) {
+    const token = data && data.token ? String(data.token) : '';
+    const currency = data && data.currency ? String(data.currency) : '';
+    if (!token || !currency) throw new Error('token and currency are required');
+    return { token, currency };
+  }
+  async handleQryOrders(data, res) {
+    try {
+      await this.waitUntilReady();
+      const { token, currency } = this._orderPairFilter(data);
+      const buyOrders = sortBuys(this.buys.filter(o => samePair(o, 'buy', token, currency))).map(o => publicOrder(o, 'buy'));
+      const sellOrders = sortSells(this.sells.filter(o => samePair(o, 'sell', token, currency))).map(o => publicOrder(o, 'sell'));
+      let buyDepth = 0n;
+      for (const order of buyOrders) {
+        buyDepth += mulUnits(parseUnits(order.remaining), parseUnits(order.price));
+      }
+      const lastPrice = await this._lastTradePrice(token, currency);
+      sendJSON(res, 200, {
+        ok: true,
+        result: true,
+        buyOrders,
+        sellOrders,
+        lastPrice,
+        buyDepth: unitsToString(buyDepth)
+      });
+    }
+    catch (err) {
+      console.error('handleQryOrders():: ', err);
+      sendJSON(res, 200, { ok: false, result: false, error: err.message });
+    }
+  }
+  async handleQryTrades(data, res) {
+    try {
+      const { token, currency } = this._orderPairFilter(data);
+      let max = Number(data && data.max) || 50;
+      if (!Number.isFinite(max) || max < 1) max = 50;
+      max = Math.min(200, Math.floor(max));
+      const rows = await this.query(
+        `SELECT mflgID, mflgPrice, mflgAmtGP,
+                UNIX_TIMESTAMP(mflgDate) * 1000 AS mflgTs
+         FROM tblmrkFillsLog
+         WHERE mflgToken = ? AND mflgCurrency = ?
+         ORDER BY mflgID DESC LIMIT ?`,
+        [token, currency, max]
+      );
+      const trades = rows.map(row => {
+        const price = parseUnits(row.mflgPrice, 'trade price');
+        const amount = parseUnits(row.mflgAmtGP, 'trade amount');
+        return {
+          id: row.mflgID,
+          price: unitsToString(price),
+          amount: unitsToString(amount),
+          total: unitsToString(mulUnits(amount, price)),
+          ts: row.mflgTs === null || row.mflgTs === undefined ? null : Number(row.mflgTs)
+        };
+      });
+      sendJSON(res, 200, { ok: true, result: true, trades });
+    }
+    catch (err) {
+      console.error('handleQryTrades():: ', err);
+      sendJSON(res, 200, { ok: false, result: false, error: err.message });
+    }
+  }
+  _requireOwner(j, userId) {
+    const address = j && j.borgToken && j.borgToken.Address;
+    return !!address && !!userId && address === userId;
+  }
+  async handleQryMyOrders(j, data, res) {
+    try {
+      await this.waitUntilReady();
+      const { token, currency } = this._orderPairFilter(data);
+      const userId = data && data.userId;
+      if (!this._requireOwner(j, userId)) {
+        return sendJSON(res, 403, { ok: false, result: false, error: 'userId does not match authenticated wallet' });
+      }
+      const buyOrders = sortBuys(
+        this.buys.filter(o => samePair(o, 'buy', token, currency) && orderUid(o, 'buy') === userId)
+      ).map(o => publicOrder(o, 'buy'));
+      const sellOrders = sortSells(
+        this.sells.filter(o => samePair(o, 'sell', token, currency) && orderUid(o, 'sell') === userId)
+      ).map(o => publicOrder(o, 'sell'));
+      sendJSON(res, 200, { ok: true, result: true, buyOrders, sellOrders });
+    }
+    catch (err) {
+      console.error('handleQryMyOrders():: ', err);
+      sendJSON(res, 200, { ok: false, result: false, error: err.message });
+    }
+  }
+  _findOwnedOpenOrder(data) {
+    const { token, currency } = this._orderPairFilter(data);
+    const userId = data && data.userId;
+    const wantedId = data && data.orderId;
+    const side = data && (data.side === 'buy' || data.side === 'sell') ? data.side : null;
+    if (side !== 'sell') {
+      const index = this.buys.findIndex(o =>
+        o.mborTranId === wantedId && o.mborUID === userId && samePair(o, 'buy', token, currency)
+      );
+      if (index !== -1) return { side: 'buy', index, order: this.buys[index] };
+    }
+    if (side !== 'buy') {
+      const index = this.sells.findIndex(o =>
+        o.msorTranId === wantedId && o.msorUID === userId && samePair(o, 'sell', token, currency)
+      );
+      if (index !== -1) return { side: 'sell', index, order: this.sells[index] };
+    }
+    return null;
+  }
+  async _cancelLocalOrder(data) {
+    await this.waitUntilReady();
+    const { token, currency } = this._orderPairFilter(data);
+    const userId = data && data.userId;
+    const orderIdToCancel = data && data.orderId;
+    if (!userId || !orderIdToCancel) throw new Error('userId and orderId are required');
+
+    const found = this._findOwnedOpenOrder(data);
+    if (!found) {
+      return { ok: false, result: false, error: 'Order not found, already closed, or not owned by wallet' };
+    }
+    const table = found.side === 'buy' ? 'tblmrkBuyOrder' : 'tblmrkSellOrder';
+    const idCol = found.side === 'buy' ? 'mborTranId' : 'msorTranId';
+    const uidCol = found.side === 'buy' ? 'mborUID' : 'msorUID';
+    const filledCol = found.side === 'buy' ? 'mborFilled' : 'msorFilled';
+    const canceledCol = found.side === 'buy' ? 'mborTradeCanceled' : 'msorTradeCanceled';
+    const result = await this.query(
+      `UPDATE ${table} SET ${canceledCol} = ? WHERE ${idCol} = ? AND ${uidCol} = ? AND ${filledCol} IS NULL AND ${canceledCol} IS NULL`,
+      [new Date(), uuidToBin(orderIdToCancel), userId]
+    );
+    if (!result || Number(result.affectedRows) !== 1) {
+      return { ok: false, result: false, error: 'Order was already filled or cancelled' };
+    }
+    if (found.side === 'buy') this.buys.splice(found.index, 1);
+    else this.sells.splice(found.index, 1);
+    return { ok: true, result: true, orderId: orderIdToCancel, side: found.side, token, currency };
+  }
+  async doHandleCancelOrder(j, data) {
+    await this.waitUntilReady();
+    const { token, currency } = this._orderPairFilter(data);
+    const userId = data && data.userId;
+    if (!this._requireOwner(j, userId)) {
+      return { ok: false, result: false, status: 403, error: 'userId does not match authenticated wallet' };
+    }
+    if (!data || !data.orderId) throw new Error('orderId is required');
+
+    const found = this._findOwnedOpenOrder(data);
+    if (!found) {
+      return { ok: false, result: false, error: 'Order not found, already closed, or not owned by wallet' };
+    }
+    const payload = { userId, orderId: data.orderId, token, currency, side: found.side };
+    const msg = { req: 'cancelOrder', response: 'cancelOrderResult', data: payload };
+    try {
+      await this.net.bcastMgr.getReplies(msg);
+    }
+    catch (err) {
+      console.error('doHandleCancelOrder():: broadcast failed:', err);
+    }
+    return await this._cancelLocalOrder(payload);
+  }
+  async handleCancelOrder(j, data, res) {
+    try {
+      const result = await this.doHandleCancelOrder(j, data);
+      const status = result.status || 200;
+      const body = { ...result };
+      delete body.status;
+      sendJSON(res, status, body);
+    }
+    catch (err) {
+      console.error('handleCancelOrder():: ', err);
+      sendJSON(res, 200, { ok: false, result: false, error: err.message });
+    }
+  }
+  async handleCancelOrderBCast(remIp, j) {
+    let result;
+    try {
+      result = await this._cancelLocalOrder(j.data || {});
+    }
+    catch (err) {
+      result = { ok: false, result: false, error: err.message };
+    }
+    if (remIp !== 'localhost') {
+      this.net.sendReply(remIp, {
+        reqId: j.reqId || (j.msg && j.msg.reqId),
+        response: 'cancelOrderResult',
+        result: result.ok ? 'OK' : 'FAIL',
+        error: result.error,
+        jsonResData: result.ok ? { orderId: result.orderId, side: result.side } : undefined
+      });
+    }
+    return result;
   }
   receptorReqNodeList(j,excludeIps=[],ncopies=3){
     console.log('Send Node List: j,excludeIps=[],ncopies',j,excludeIps=[],ncopies);
@@ -831,55 +1040,75 @@ class BTraderReceptor extends PtreeReceptor {
     this.peer = peerTree;
   }
 
+  _walletAddress(j) {
+    return j && j.borgToken && j.borgToken.Address;
+  }
   async handleReq(j, res) {
-    switch (j.msg.req) {
+    const msg = j.msg || {};
+    const data = msg.data || {};
+    try {
+      switch (msg.req) {
+        case 'buy':
+          return await this.handleBuy(j, data, res);
 
-      case 'buy':
-        return this.handleBuy(j.msg.data, res);
+        case 'sell':
+          return await this.handleSell(j, data, res);
 
-      case 'sell':
-        return this.handleSell(j.msg.data, res);
+        case 'qryOrders':
+          return await this.peer.handleQryOrders(data, res);
 
-      case 'qryOrders':
-        return this.handleQryOrders(res);
+        case 'qryTrades':
+          return await this.peer.handleQryTrades(data, res);
 
-      case 'match':
-        return this.handleMatch(res);
+        case 'qryMyOrders':
+          return await this.peer.handleQryMyOrders(j, data, res);
 
-      default:
-        res.writeHead(404);
-        res.end(JSON.stringify({ error: 'Unknown request' }));
+        case 'cancelOrder':
+          return await this.peer.handleCancelOrder(j, data, res);
+
+        case 'match':
+          return await this.handleMatch(data, res);
+
+        default:
+          return sendJSON(res, 404, { ok: false, result: false, error: 'Unknown request' });
+      }
+    }
+    catch (err) {
+      console.error('BTraderReceptor.handleReq():: ', err);
+      return sendJSON(res, 200, { ok: false, result: false, error: err.message });
     }
   }
 
-  handleBuy(data, res) {
-    this.peer.doHandlePlaceBuy({
+  async handleBuy(j, data, res) {
+    if (!data.userId || data.userId !== this._walletAddress(j)) {
+      return sendJSON(res, 403, { ok: false, result: false, error: 'userId does not match authenticated wallet' });
+    }
+    const result = await this.peer.doHandlePlaceBuy({
       req: 'placeBuyOrder',
       data
     });
-
-    res.writeHead(200);
-    res.end(JSON.stringify({ ok: true }));
+    return sendJSON(res, 200, result);
   }
 
-  handleSell(data, res) {
-    this.peer.doHandlePlaceSell({
+  async handleSell(j, data, res) {
+    if (!data.userId || data.userId !== this._walletAddress(j)) {
+      return sendJSON(res, 403, { ok: false, result: false, error: 'userId does not match authenticated wallet' });
+    }
+    const result = await this.peer.doHandlePlaceSell({
       req: 'placeSellOrder',
       data
     });
-
-    res.writeHead(200);
-    res.end(JSON.stringify({ ok: true }));
+    return sendJSON(res, 200, result);
   }
 
-  handleMatch(res) {
-    this.peer.matchNow();
-
-    res.writeHead(200);
-    res.end(JSON.stringify({ ok: true,msg : 'matching complete' }));
+  async handleMatch(data, res) {
+    const result = await this.peer.matchNow(data.token, data.currency);
+    if (result && result.error) {
+      return sendJSON(res, 200, { ok: false, result: false, error: result.error });
+    }
+    return sendJSON(res, 200, { ok: true, result: true, ...(result || {}) });
   }
 }
 
 module.exports.BTraderOrganObj = BTraderOrganObj;
 module.exports.BTraderReceptor = BTraderReceptor;
-

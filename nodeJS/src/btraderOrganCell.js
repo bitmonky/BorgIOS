@@ -13,7 +13,9 @@ const options = {
 // Borg cell configuration
 const borg = {
   netPort: 11400,     // PeerTree network port
-  recpPort: 11401,    // HTTP receptor port
+  // Must match the btraderOrganCell portal entry. The current network
+  // registry advertises 11441; allow a local deployment override.
+  recpPort: Number(process.env.BTRADER_RECP_PORT) || 11441,
   monPort: 11402,     // PeerTree monitor port
   maxChildren: 3,     // PeerTree branching factor
   netName: process.title
@@ -51,4 +53,3 @@ function startCell(cell) {
 }
 
 main();
-
