@@ -532,6 +532,16 @@ catch {console.log('database config file `dbconf` NOT Found.');}
 try {dba = JSON.parse(dba);}
 catch {console.log('Error parsing `dbconf` file');}
 
+let reconnectTimer = null;
+function scheduleReconnect(delay = 2000) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    con = createConnection();
+  }, delay);
+  if (reconnectTimer.unref) reconnectTimer.unref();
+}
+
 let con = createConnection();
 
 function createConnection() {
@@ -547,7 +557,10 @@ function createConnection() {
   connection.connect((err) => {
     if (err) {
       console.error('Error connecting to database:', err);
-      setTimeout(createConnection, 2000); // Retry connection
+      if (con === connection) {
+        con = null;
+        scheduleReconnect(2000);
+      }
     } else {
       console.log('Connected to database');
     }
@@ -555,26 +568,58 @@ function createConnection() {
 
   connection.on('error', (err) => {
     console.error('BORG:MySQL Error:', err);
-    if (err.code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' || err.code === 'ECONNRESET') {
+    if (err.fatal || err.code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' || err.code === 'ECONNRESET') {
       console.log('Reconnecting after fatal error...');
-      connection.destroy();
-      con = createConnection(); // Reconnect after fatal error
+      if (con !== connection) return;
+      con = null;
+      try {
+        connection.removeAllListeners('error');
+        connection.destroy();
+      } catch (e) {
+        console.log('connection.destroy():: failed', e.message);
+      }
+      scheduleReconnect(1000);
     }
   });
 
   return connection;
 }
 
+let heartbeatInFlight = false;
 function heartbeat() {
-  con.ping((err) => {
+  if (!con) {
+    console.log('⚠️HeartBeat: No connection ');
+    return;
+  }
+  if (heartbeatInFlight) return;
+
+  const target = con;
+  heartbeatInFlight = true;
+  target.ping((err) => {
+    heartbeatInFlight = false;
+    if (target !== con) return;
     if (err) {
       console.error('BORG::mySQL::Heartbeat failed, attempting to reconnect...', err);
-      con.destroy();
-      con = createConnection();
-    } 
+      con = null;
+      try {
+        target.removeAllListeners('error');
+        target.destroy();
+      } catch (e) {
+        console.log('connection.destroy():: failed', e.message);
+      }
+      scheduleReconnect(500);
+    }
   });
+
+  // resetDb() uses the mysql2 pool; keep one pooled connection warm too.
+  if (pool) {
+    pool.query('SELECT 1', (err) => {
+      if (err) console.error('BORG::pool::Heartbeat failed:', err.code || err.message);
+    });
+  }
 }
-setInterval(heartbeat, 15000);
+const heartbeatInterval = setInterval(heartbeat, 3000);
+if (heartbeatInterval.unref) heartbeatInterval.unref();
 console.log('Heartbeat system initialized.');
 
 var mysqlp = require('mysql2');
@@ -586,17 +631,25 @@ var pool  = mysqlp.createPool({
   database: "peerPay",
   dateStrings     : "date",
   multipleStatements: true,
-  supportBigNumbers : true
+  supportBigNumbers : true,
+  enableKeepAlive : true,
+  keepAliveInitialDelay: 10000
 });
 
 pool.on('connection', (connection) => {
   connection.on('error', (err) => {
     console.error('BORG:POOL:Connection error:', err);
-    if (err.code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR') {
+    if (err.fatal ||
+        err.code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
+        err.code === 'ECONNRESET') {
       console.log('Removing faulty connection...');
       connection.destroy(); // Remove bad connection
     }
   });
+});
+
+pool.on('error', (err) => {
+  console.error('BORG:POOL:Error:', err.code || err.message);
 });
 
 function dbConFail(resolve,msg){
