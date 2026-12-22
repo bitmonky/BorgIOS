@@ -8,6 +8,7 @@ const {MkyWebConsole}     = require('./networkWebConsole.js');
 
 const db = require('./btraderDB');
 const crypto = require('crypto');
+const { BTraderEscrow } = require('./btraderEscrow.js');
 const {
   parseUnits,
   unitsToString,
@@ -94,6 +95,8 @@ class BTraderOrganObj {
     this.sells     = [];
     this.ordBookStatus = 'startup';
     this.ordBookReady = this.ordBookStart();
+    this.escrow    = new BTraderEscrow(this);
+    this.escrow.init().catch((err) => console.log('BTraderEscrow.init():: ', err.message));
     //setTimeout(()=> {this.testSendFile();},10*1000);
   }
 
@@ -114,7 +117,7 @@ class BTraderOrganObj {
         ORDER BY mborID ASC
       `),
       this.query(`
-        SELECT msorID,msorTranId,msorUID,msorToken,msorCurrency,msorMin,msorAmtGP,msorAllocated,msorFilled
+        SELECT msorID,msorTranId,msorUID,msorToken,msorCurrency,msorMin,msorAmtGP,msorAllocated,msorFilled,msorEscrowTx
         FROM tblmrkSellOrder
         WHERE msorFilled IS NULL AND msorTradeCanceled IS NULL
         ORDER BY msorID ASC
@@ -135,7 +138,8 @@ class BTraderOrganObj {
       msorMin    : toFixed9(sell.msorMin, 'sell price'),
       msorAmtGP  : toFixed9(sell.msorAmtGP, 'sell amount'),
       msorAllocated: toFixed9(sell.msorAllocated || '0', 'sell filled amount'),
-      msorCurrency: sell.msorCurrency || ''
+      msorCurrency: sell.msorCurrency || '',
+      msorEscrowTx: sell.msorEscrowTx || null
     }));
     console.log(`loadOrderBookFromSQL():: loaded ${this.buys.length} buys and ${this.sells.length} sells`);
   }
@@ -197,6 +201,15 @@ class BTraderOrganObj {
       case 'cancelOrder':
         return await this.handleCancelOrderBCast(remIp, payload);
 
+      case 'btraderEscrowOffer':
+        return await this.escrow.handleOffer(payload);
+
+      case 'btraderEscrowLookup':
+        return await this.escrow.handleLookup(payload);
+
+      case 'btraderEscrowAnnounce':
+        return await this.escrow.handleAnnounce(payload);
+
       default:
         return false;
     }
@@ -217,6 +230,7 @@ class BTraderOrganObj {
         return this.getFileFinal(j);
 
       default:
+        if (this.escrow && await this.escrow.handleRpc(remIp, j)) return true;
         return false;
     }
   }
@@ -341,7 +355,7 @@ class BTraderOrganObj {
         return { ok: false, error: (local && local.error) || 'SQL_INSERT_FAILED' };
       }
 
-      await this.matchNow(token, currency);
+      await this.matchNow(token, currency, true);
       return { ok: true, result: true, orderId: order.mborTranId };
     }
     catch (err) {
@@ -429,6 +443,9 @@ class BTraderOrganObj {
   // SELL ORDER
   // ---------------------------------------------------------
   async doHandlePlaceSell(j) {
+    let deposit = null;
+    let orderId = null;
+    let orderInserted = false;
     try {
       await this.waitUntilReady();
       const { userId, token, currency, minPrice, baseQty } = j.data || {};
@@ -439,15 +456,27 @@ class BTraderOrganObj {
       if (priceUnits <= 0n) throw new Error('minPrice must be greater than zero');
       if (baseUnits <= 0n) throw new Error('baseQty must be greater than zero');
 
+      // A sell order is only accepted once the seller's signed SHELLS deposit
+      // has been verified, relayed to peerPays, and confirmed there.  The
+      // deposit is claimed for this order UUID before the order is broadcast.
+      orderId = crypto.randomUUID();
+      try {
+        deposit = await this.escrow.acceptSellDeposit(j.data, orderId);
+      }
+      catch (err) {
+        return { ok: false, result: false, error: err.message };
+      }
+
       const order = {
-        msorTranId    : crypto.randomUUID(),
+        msorTranId    : orderId,
         msorUID       : userId,
         msorToken     : token,
         msorCurrency  : currency,
         msorMin       : unitsToString(priceUnits),
         msorAmtGP     : unitsToString(baseUnits),
         msorAllocated : '0.000000000',
-        msorFilled    : null
+        msorFilled    : null,
+        msorEscrowTx  : deposit.tx
       };
       const msg = {
         req      : 'placeSellOrder',
@@ -457,17 +486,23 @@ class BTraderOrganObj {
 
       const doTry = await this.net.bcastMgr.getReplies(msg);
       if (!doTry || (doTry.result !== 'OK' && doTry.result !== 'NOBODY')) {
+        await this.escrow.releaseDepositClaim(deposit.tx, orderId);
         return { ok: false, error: 'ORDER_BROADCAST_FAILED' };
       }
 
       const local = await this.handlePlaceSell('localhost', msg);
       if (!local || local.result !== 'OK') {
+        await this.escrow.releaseDepositClaim(deposit.tx, orderId);
         return { ok: false, error: (local && local.error) || 'SQL_INSERT_FAILED' };
       }
-      await this.matchNow(token, currency);
+      orderInserted = true;
+      await this.matchNow(token, currency, true);
       return { ok: true, result: true, orderId: order.msorTranId };
     }
     catch (err) {
+      if (deposit && orderId && !orderInserted) {
+        await this.escrow.releaseDepositClaim(deposit.tx, orderId).catch(() => {});
+      }
       console.error('doHandlePlaceSell():: ', err);
       return { ok: false, result: false, error: err.message };
     }
@@ -479,8 +514,8 @@ class BTraderOrganObj {
     // 1. Insert into SQL (with error handling)
     const sql = `
       INSERT INTO tblmrkSellOrder
-        (msorTranId,msorUID,msorToken,msorCurrency,msorMin,msorAmtGP,msorAllocated,msorDate)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+        (msorTranId,msorUID,msorToken,msorCurrency,msorMin,msorAmtGP,msorAllocated,msorDate,msorEscrowTx)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
     const params = [
       uuidToBin(o.msorTranId),
@@ -490,7 +525,8 @@ class BTraderOrganObj {
       toFixed9(o.msorMin, 'sell price'),
       toFixed9(o.msorAmtGP, 'sell amount'),
       toFixed9(o.msorAllocated || '0', 'sell filled amount'),
-      toMySQLDate(Date.now())
+      toMySQLDate(Date.now()),
+      o.msorEscrowTx || null
     ];
 
     console.log(`handlePlaceSell():: `,sql,params);
@@ -553,7 +589,7 @@ class BTraderOrganObj {
   // ---------------------------------------------------------
   // MATCHING TRIGGER
   // ---------------------------------------------------------
-  async matchNow(token = null, currency = null) {
+  async matchNow(token = null, currency = null, settle = false) {
     console.log(`matchNow():: Begin`);
     // Prevent matching during rejoin
     await this.waitUntilReady();
@@ -589,6 +625,16 @@ class BTraderOrganObj {
 
     if (allFills.length === 0) return { matched: 0, fills: [] };
 
+    // Remember who receives the base token and whether the resting sell was
+    // escrow-funded.  Orders are still in this.buys/this.sells here; the
+    // in-memory book is pruned only by applyMatchResultsLocal() below.
+    for (const f of allFills) {
+      const buy  = this.buys.find((o) => o.mborTranId === f.buyId);
+      const sell = this.sells.find((o) => o.msorTranId === f.sellId);
+      f.buyerUid     = buy ? buy.mborUID : null;
+      f.sellEscrowTx = sell ? (sell.msorEscrowTx || null) : null;
+    }
+
     // Apply fills to SQL + memory
     const ok = await this.applyMatchResultsSQL({ fills: allFills });
     if (!ok) {
@@ -611,6 +657,22 @@ class BTraderOrganObj {
       console.error('matchNow():: broadcast failed:', err);
     }
     this.applyMatchResultsLocal(allFills);
+
+    // Release the sold SHELLS from the escrow wallet to each buyer.  Only the
+    // node that ran this match releases; peers only apply the fill broadcast.
+    // Fills of sells that were not escrow-funded are skipped.
+    if (settle && this.escrow) {
+      for (const f of allFills) {
+        if (!f.sellEscrowTx) continue;
+        try {
+          const paid = await this.escrow.releaseFill(f, f.buyerUid, f.sellEscrowTx);
+          if (!paid.ok) console.log('matchNow():: escrow fill payout failed:', f.sellId, paid.error);
+        }
+        catch (err) {
+          console.log('matchNow():: escrow fill payout error:', err.message);
+        }
+      }
+    }
     return { matched: allFills.length, fills: allFills };
   }
   async handleApplyMatchResults(remIp, j) {
@@ -940,7 +1002,21 @@ class BTraderOrganObj {
     catch (err) {
       console.error('doHandleCancelOrder():: broadcast failed:', err);
     }
-    return await this._cancelLocalOrder(payload);
+    const result = await this._cancelLocalOrder(payload);
+
+    // Sell orders hold the seller's SHELLS in the BTrader escrow wallet.
+    // Return whatever was not filled to the seller.  Only the node that ran
+    // the cancel refunds; peers only apply the cancel broadcast.
+    if (result && result.ok && found.side === 'sell' && this.escrow) {
+      try {
+        result.refund = await this.escrow.refundSell(found.order);
+      }
+      catch (err) {
+        console.error('doHandleCancelOrder():: escrow refund failed:', err.message);
+        result.refund = { ok: false, error: err.message };
+      }
+    }
+    return result;
   }
   async handleCancelOrder(j, data, res) {
     try {
@@ -1069,6 +1145,17 @@ class BTraderReceptor extends PtreeReceptor {
         case 'match':
           return await this.handleMatch(data, res);
 
+        case 'escrowInfo': {
+          if (!this.peer.escrow) return sendJSON(res, 503, { ok: false, result: false, error: 'Escrow not available' });
+          try {
+            const info = await this.peer.escrow.getInfo();
+            return sendJSON(res, 200, { ok: true, result: true, ...info });
+          }
+          catch (err) {
+            return sendJSON(res, 200, { ok: false, result: false, error: err.message });
+          }
+        }
+
         default:
           return sendJSON(res, 404, { ok: false, result: false, error: 'Unknown request' });
       }
@@ -1102,7 +1189,7 @@ class BTraderReceptor extends PtreeReceptor {
   }
 
   async handleMatch(data, res) {
-    const result = await this.peer.matchNow(data.token, data.currency);
+    const result = await this.peer.matchNow(data.token, data.currency, true);
     if (result && result.error) {
       return sendJSON(res, 200, { ok: false, result: false, error: result.error });
     }

@@ -49,6 +49,7 @@ CREATE TABLE `tblmrkSellOrder` (
   `msorNSF` datetime DEFAULT NULL,
   `msorUseTradeWallet` int(11) DEFAULT NULL,
   `msorTokReturnQty` decimal(29,9) DEFAULT NULL,
+  `msorEscrowTx` varchar(84) DEFAULT NULL,
   PRIMARY KEY (`msorID`),
   UNIQUE KEY `uniq_msorTranId` (`msorTranId`),
   KEY `ndxMsorMin` (`msorMin`),
@@ -63,7 +64,8 @@ CREATE TABLE `tblmrkSellOrder` (
   KEY `ndxMsorPayment` (`msorPayment`),
   KEY `ndxMsorCurrency` (`msorCurrency`),
   KEY `ndxMsorToken` (`msorToken`),
-  KEY `ndxMsorNSF` (`msorNSF`)
+  KEY `ndxMsorNSF` (`msorNSF`),
+  KEY `ndxMsorEscrowTx` (`msorEscrowTx`)
 ) ENGINE=InnoDB AUTO_INCREMENT=6 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
  CREATE TABLE `tblmrkFillsLog` (
@@ -98,3 +100,54 @@ CREATE TABLE `tblmrkSellOrder` (
   KEY `ndxMflgNSF` (`mflgNSF`),
   KEY `idx_mflgTranId` (`mflgTranId`)
 ) ENGINE=InnoDB AUTO_INCREMENT=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE `tblmrkEscrowWallet` (
+  `tewID` tinyint(4) NOT NULL DEFAULT 1,
+  `tewAddress` varchar(64) NOT NULL,
+  `tewPublicKey` varchar(200) NOT NULL,
+  `tewCustodians` text,
+  `tewCreatedAt` bigint(20) unsigned DEFAULT NULL,
+  `tewUpdatedAt` bigint(20) unsigned DEFAULT NULL,
+  PRIMARY KEY (`tewID`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- tecSecret holds the JSON ciphertext produced by SecureMnemonicStorage
+-- (PBKDF2-SHA256 + AES-256-GCM, BTRADER_ESCROW_PASSPHRASE) for privateKey + mnemonic.
+CREATE TABLE `tblmrkEscrowCustody` (
+  `tecID` tinyint(4) NOT NULL DEFAULT 1,
+  `tecAddress` varchar(64) NOT NULL,
+  `tecSecret` longtext NOT NULL,
+  `tecStoredAt` bigint(20) unsigned DEFAULT NULL,
+  PRIMARY KEY (`tecID`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE `tblmrkEscrowDeposit` (
+  `tedID` bigint(20) NOT NULL AUTO_INCREMENT,
+  `tedTx` varchar(84) NOT NULL,
+  `tedFrom` varchar(64) DEFAULT NULL,
+  `tedTo` varchar(64) DEFAULT NULL,
+  `tedAmount` decimal(29,9) DEFAULT NULL,
+  `tedOrderId` char(36) DEFAULT NULL,
+  `tedStatus` varchar(16) DEFAULT NULL,
+  `tedError` varchar(250) DEFAULT NULL,
+  `tedCreatedAt` bigint(20) unsigned DEFAULT NULL,
+  `tedUpdatedAt` bigint(20) unsigned DEFAULT NULL,
+  PRIMARY KEY (`tedID`),
+  UNIQUE KEY `uniq_tedTx` (`tedTx`),
+  KEY `ndx_tedOrderId` (`tedOrderId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE `tblmrkEscrowPayout` (
+  `tepID` bigint(20) NOT NULL AUTO_INCREMENT,
+  `tepRef` varchar(160) NOT NULL,
+  `tepKind` varchar(16) DEFAULT NULL,
+  `tepTo` varchar(64) DEFAULT NULL,
+  `tepAmount` decimal(29,9) DEFAULT NULL,
+  `tepTx` varchar(84) DEFAULT NULL,
+  `tepStatus` varchar(16) DEFAULT NULL,
+  `tepError` varchar(250) DEFAULT NULL,
+  `tepCreatedAt` bigint(20) unsigned DEFAULT NULL,
+  `tepUpdatedAt` bigint(20) unsigned DEFAULT NULL,
+  PRIMARY KEY (`tepID`),
+  UNIQUE KEY `uniq_tepRef` (`tepRef`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;

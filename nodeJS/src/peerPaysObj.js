@@ -41,6 +41,24 @@ function calculateHash(txt) {
   return crypto.createHash('sha256').update(txt).digest('hex');
 }
 
+// Exact 9-decimal helpers for pLedger amounts.  The ledger columns are
+// DECIMAL(29,9); depending on the mysql driver's big-number settings they
+// arrive as strings or already-rounded Numbers.  Compare and do arithmetic in
+// BigInt units so the result never depends on that representation.
+const PAY_SCALE = 1000000000n;
+function amountToUnits(value) {
+  const s = value === null || value === undefined ? '' : String(value).trim();
+  if (!/^\d+(?:\.\d{1,9})?$/.test(s)) return null;
+  const [whole, fraction = ''] = s.split('.');
+  return BigInt(whole) * PAY_SCALE + BigInt((fraction + '000000000').slice(0, 9));
+}
+function amountFromUnits(units) {
+  const negative = units < 0n;
+  const abs = negative ? -units : units;
+  const padded = abs.toString().padStart(10, '0');
+  return (negative ? '-' : '') + padded.slice(0, -9) + '.' + padded.slice(-9);
+}
+
 /*********************************************
 PeerPay Receptor Node: listens on port 
 ==============================================
@@ -222,6 +240,37 @@ class peerPaysCellReceptor{
     res.end(`{"result":false,"error": "Invalid BorgToken Request Rejected","msg":"${doTry.msg}"}`);
     return false;
   }
+  // A payment is authorised by its own signature, not by the identity that
+  // submits it to this cell.  That lets a trusted relay (e.g. BTrader) submit
+  // a user-signed deposit, and lets an escrow-key holder submit a signed
+  // payout from the escrow address.  All three bindings are required:
+  //   trans.from === payment.from
+  //   auth.tx      === sha256(JSON.stringify(payment))   (ledger / dedup id)
+  //   p2pkh(auth.pubKey) === payment.from                 (signer is the payer)
+  // Otherwise a signed payment could be replayed under a fresh auth.tx, or a
+  // relayer could attach its own key while claiming somebody else's address.
+  verifySignedPayment(trans) {
+    try {
+      if (!trans || !trans.payment || !trans.auth) return false;
+      const payment = trans.payment;
+      const auth    = trans.auth;
+      if (!payment.from || !auth.pubKey || !auth.signature) return false;
+      if (trans.from !== payment.from) return false;
+
+      const msgHash = calculateHash(JSON.stringify(payment));
+      if (!auth.tx || auth.tx !== msgHash) return false;
+
+      const signer = bitcoin.payments.p2pkh({ pubkey: Buffer.from(String(auth.pubKey), 'hex') });
+      if (signer.address !== payment.from) return false;
+
+      const publicKey = ec.keyFromPublic(auth.pubKey, 'hex');
+      return publicKey.verify(msgHash, auth.signature);
+    }
+    catch (err) {
+      console.log('verifySignedPayment():: ', err.message);
+      return false;
+    }
+  }
   async watchEndPoints() {
     try {
       let maxIPs = this.peer.net.maxEndPoints;
@@ -314,9 +363,13 @@ class peerPaysCellReceptor{
   async reqCreateOpeningBalance(j,res,borgToken){
     console.log(`reqCreateOpeningBalance():: `,j,borgToken);
 
-    // examin transaction to ensure it amounts contain zeros only and  is for the correct user.
+    // Examine the transaction: it must be a zero-amount self transaction,
+    // signed by the address it opens (self-submitted or relayed).  The
+    // signature is the authority; the submitter's borgToken need not be that
+    // address, which is what lets an escrow key holder open its account.
     let trans = j.trans;
-    if (trans.from !== trans.payment.to || trans.from !== borgToken.Address || trans.payment.amount !== '0.000000000'){
+    if (!trans || !trans.payment || trans.from !== trans.payment.to || trans.from !== trans.payment.from ||
+        trans.payment.amount !== '0.000000000' || !this.verifySignedPayment(trans)){
       res.end('{"result":"tranFail","trans": '+ JSON.stringify(trans) +',"error" : "Invalid Opening Balance Transaction..."}');
       return;
     }
@@ -368,14 +421,20 @@ class peerPaysCellReceptor{
   async reqMakeUserTransaction(j,res,borgToken){
     console.log('reqMakeUserTransaction:',j);
 
-    // examin transaction to ensure the from user is the same as the borgToke.
+    // Accept a valid signed payment from its payer (self-submit) or from a
+    // trusted relay submitting the payer's signed transaction (e.g. BTrader
+    // forwarding a user-signed deposit).  verifySignedPayment binds auth.tx
+    // to the payment and the signing key to payment.from, so a relay can not
+    // alter the payment, forge the sender, or replay it under a new tx id.
     let trans = j.trans;
-    if (trans.from !== borgToken.Address || trans.payment.amount < 0){
-      res.end('{"result":"tranFail","trans": JSON.stringify(trans),"error" : "From Address or Invalid send amount..."}');
+    const amountUnits = trans && trans.payment ? amountToUnits(trans.payment.amount) : null;
+    if (amountUnits === null || !this.verifySignedPayment(trans)){
+      res.end(JSON.stringify({ result: 'tranFail', trans: trans, error: 'Invalid or Unauthorized Transaction...' }));
       return;
     }    
     const bal = await this.peer.receptorReqUserBalance(j);
-    if (bal.balance < j.trans.payment.amount){
+    const balUnits = amountToUnits(bal.balance);
+    if (balUnits === null || balUnits < amountUnits){
       res.end('{"result":"tranFail","balance":'+bal.balance+',"confirms":'+bal.confirms+',"error" : "Insuficient Funds..."}');
       return;
     }
@@ -911,10 +970,22 @@ class peerPaysObj {
           return;
         }
 
-        j.trans.payment.frBalance = bFrom.balance - j.trans.payment.amount;
-        j.trans.payment.toBalance = Number(bTo.balance) + Number(j.trans.payment.amount);
-        
-        if (j.trans.payment.frBalance < 0){
+        const fromUnits   = amountToUnits(bFrom.balance);
+        const toUnits     = amountToUnits(bTo.balance);
+        const amountUnits = amountToUnits(j.trans.payment.amount);
+
+        if (fromUnits === null || toUnits === null || amountUnits === null){
+            console.log('Transaction Rejected Reason - BAD_AMOUNT.');
+            this.net.sendReply(remIp, {
+                req     : 'makeUserTransRes',
+                reqId   : j.reqId,
+                status  : 'error',
+                message : 'BAD_AMOUNT'
+            });
+            return;
+        }
+
+        if (fromUnits < amountUnits){
             console.log('Transaction Rejected Reason - NSF.');
             this.net.sendReply(remIp, {
                 req     : 'makeUserTransRes',
@@ -924,6 +995,12 @@ class peerPaysObj {
             });
             return;
         }
+
+        // Exact 9-decimal arithmetic: the DECIMAL(29,9) values may arrive as
+        // strings (or already-rounded Numbers), so never compare/subtract them
+        // as JavaScript Numbers.
+        j.trans.payment.frBalance = amountFromUnits(fromUnits - amountUnits);
+        j.trans.payment.toBalance = amountFromUnits(toUnits + amountUnits);
 
         // 4. If signature is valid and transaction is not a duplicate, insert it
         this.doInsertTransaction(j, remIp);
@@ -935,8 +1012,20 @@ class peerPaysObj {
     const crypto = require('crypto');
     //return true; //CDDDDG REMOVE IN PROD XXXXX
     try {
+      if (!payment || !auth) return false;
       const publicKey = ec.keyFromPublic(auth.pubKey, 'hex');
       const msgHash   = calculateHash(JSON.stringify(payment));
+
+      // auth.tx is the dedup key (pLedger.pledTx) and is NOT covered by the
+      // signature, so it must equal the payment hash.  Without this check the
+      // same signed payment can be replayed with a fresh auth.tx each time.
+      if (!auth.tx || auth.tx !== msgHash) return false;
+
+      // The signer must be the paying address.  The HTTP receptor used to
+      // rely on trans.from === borgToken.Address for this; a relayed payment
+      // has no such borgToken, so every peer node must check the key binding.
+      const signer = bitcoin.payments.p2pkh({ pubkey: Buffer.from(String(auth.pubKey), 'hex') });
+      if (signer.address !== payment.from) return false;
 
       console.log(`verifySignature():: `,msgHash,JSON.stringify(payment));
       return  publicKey.verify(msgHash, auth.signature);
