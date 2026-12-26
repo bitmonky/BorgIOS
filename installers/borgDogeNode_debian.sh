@@ -21,9 +21,19 @@ timedatectl set-ntp false
 # ---------------------------------------------------------
 # Install Node.js 20
 # ---------------------------------------------------------
-curl -sL https://deb.nodesource.com/setup_20.x -o nodesource_setup.sh
-bash nodesource_setup.sh
-apt install -y nodejs
+if ! command -v node >/dev/null 2>&1; then
+    echo "Node.js not found, installing..."
+    curl -fsL https://deb.nodesource.com/setup_20.x -o nodesource_setup.sh
+    bash nodesource_setup.sh
+    apt install -y nodejs
+elif [[ "$(node -v)" != v20.* ]]; then
+    echo "Node.js $(node -v) found, updating to v20..."
+    curl -fsL https://deb.nodesource.com/setup_20.x -o nodesource_setup.sh
+    bash nodesource_setup.sh
+    apt install -y nodejs
+else
+    echo "Node.js 20 already installed ($(node -v)), skipping."
+fi
 
 # ---------------------------------------------------------
 # Directory layout
