@@ -72,6 +72,8 @@ curl -fsSL https://admin.bitmonky.com/bitMDis/borgDogeNodeCell.js -o borgDogeNod
 curl -fsSL https://admin.bitmonky.com/bitMDis/borgDogeSchema.sql  -o /mnt/db/dumps/borgDogeSchema.sql
 curl -fsSL https://admin.bitmonky.com/bitMDis/pstartDogeCell.sh   -o pstartDogeCell.sh
 
+curl -fsSL https://admin.bitmonky.com/bitMDis/myNodeList-11403-borgDogeNodeCell.net -o keys/myNodeList-11403-borgDogeNodeCell.net
+
 chmod 774 pstartDogeCell.sh
 
 # ---------------------------------------------------------
@@ -160,7 +162,6 @@ fi
 echo "Loading/verifying BorgDoge ledger schema..."
 mysql < /mnt/db/dumps/borgDogeSchema.sql
 
-
 # ---------------------------------------------------------
 # Dogecoin Core Install (BorgDoge)
 # ---------------------------------------------------------
@@ -196,12 +197,14 @@ DOGE_RPCUSER="borgDogeRPC"
 DOGE_RPCPASS="$(openssl rand -hex 18)"
 
 # Write dogecoin.conf — RPC locked to localhost only
+# NOTE: daemon=0 because systemd manages the process (daemon=1 would fork
+# and systemd would think the service exited). systemd provides restart=always.
 cat > "${DOGE_DATA}/dogecoin.conf" <<EOF
 # Dogecoin Core Configuration - BorgDoge
 # RPC locked to localhost for security
 
 server=1
-daemon=1
+daemon=0
 listen=1
 
 # Run as a pruned node instead of storing the full Dogecoin blockchain.
@@ -232,10 +235,69 @@ chmod 600 "${DOGE_DATA}/dogecoin.conf"
 echo "{\"user\":\"${DOGE_RPCUSER}\",\"pass\":\"${DOGE_RPCPASS}\",\"port\":22555,\"host\":\"127.0.0.1\"}" > "${DOGE_DIR}/dogecoinrpc.json"
 chmod 600 "${DOGE_DIR}/dogecoinrpc.json"
 
+# ---------------------------------------------------------
+# systemd service — auto-start on boot, auto-restart on crash
+# ---------------------------------------------------------
+echo "Installing systemd unit for dogecoind..."
+
+cat > /etc/systemd/system/dogecoind.service <<EOF
+[Unit]
+Description=Dogecoin Core Daemon (BorgDoge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${DOGE_DIR}/dogecoind -datadir=${DOGE_DATA}
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+KillSignal=SIGINT
+LimitNOFILE=100000
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+
+# If a manual dogecoind is running from a previous install, stop it
+if pgrep -x dogecoind >/dev/null 2>&1 && ! systemctl is-active --quiet dogecoind; then
+    echo "Stopping pre-existing dogecoind..."
+    "${DOGE_DIR}/dogecoin-cli" -datadir="${DOGE_DATA}" stop || pkill -x dogecoind
+    sleep 3
+fi
+
+systemctl enable dogecoind.service
+systemctl start dogecoind.service
+
+# ---------------------------------------------------------
+# Verify RPC is up (retry — RPC takes a moment after start)
+# ---------------------------------------------------------
+echo "Waiting for Dogecoin RPC to come up..."
+DOGE_UP=0
+for i in $(seq 1 15); do
+    if "${DOGE_DIR}/dogecoin-cli" -datadir="${DOGE_DATA}" getblockchaininfo >/dev/null 2>&1; then
+        DOGE_UP=1
+        break
+    fi
+    sleep 2
+done
+
+if [ "${DOGE_UP}" -eq 1 ]; then
+    echo "Dogecoin node is up."
+    "${DOGE_DIR}/dogecoin-cli" -datadir="${DOGE_DATA}" getblockchaininfo | head -20
+else
+    echo "WARNING: Dogecoin RPC not responding after 30s."
+    echo "Check: systemctl status dogecoind"
+    echo "Check: tail -50 ${DOGE_DATA}/debug.log"
+fi
+
 echo "Dogecoin Core installed to ${DOGE_DIR}"
 echo "Data directory: ${DOGE_DATA}"
 echo "Pruned mode enabled: target ${DOGE_PRUNE_MB} MiB of block data."
 echo "RPC credentials: ${DOGE_DIR}/dogecoinrpc.json"
+echo "Service: systemctl status dogecoind"
 
 # ---------------------------------------------------------
 # Done

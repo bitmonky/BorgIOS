@@ -36,21 +36,34 @@ echo "borgDogeNodeCell files updated!"
 echo "Run with: pm2 start borgDogeNodeCell.js"
 
 # ---------------------------------------------------------
-# Start Dogecoin node
+# Ensure Dogecoin node is running (managed by systemd)
 # ---------------------------------------------------------
 DOGE_DIR="/peerTree/borgDoge"
 DOGE_DATA="${DOGE_DIR}/data"
+DOGE_SERVICE="dogecoind.service"
 
-if ! pgrep -x dogecoind >/dev/null 2>&1; then
-    echo "Starting dogecoind..."
-    /peerTree/borgDoge/dogecoind -datadir="${DOGE_DATA}"
-    sleep 3
+if ! systemctl is-active --quiet "${DOGE_SERVICE}"; then
+    echo "Starting ${DOGE_SERVICE} via systemd..."
+    systemctl start "${DOGE_SERVICE}"
 fi
 
-if /peerTree/borgDoge/dogecoin-cli -datadir="${DOGE_DATA}" getblockchaininfo >/dev/null 2>&1; then
+# Wait for RPC to respond (systemd start is async; RPC takes a moment)
+DOGE_UP=0
+for i in $(seq 1 15); do
+    if "${DOGE_DIR}/dogecoin-cli" -datadir="${DOGE_DATA}" getblockchaininfo >/dev/null 2>&1; then
+        DOGE_UP=1
+        break
+    fi
+    sleep 2
+done
+
+if [ "${DOGE_UP}" -eq 1 ]; then
     echo "Dogecoin node is up."
 else
-    echo "WARNING: Dogecoin RPC not responding — check ${DOGE_DATA}/debug.log"
+    echo "WARNING: Dogecoin RPC not responding after 30s."
+    echo "Check: systemctl status ${DOGE_SERVICE}"
+    echo "Check: journalctl -u ${DOGE_SERVICE} -n 50"
+    echo "Check: tail -50 ${DOGE_DATA}/debug.log"
 fi
 
 node borgDogeNodeCell.js
