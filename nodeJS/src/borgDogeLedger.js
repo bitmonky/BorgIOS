@@ -31,9 +31,19 @@ class BorgDogeLedger {
       this.store = new BorgDogeStore(options.db || null);
     }
     this.wallet = options.wallet || organ.dogeWallet || null;
-    this.nodeId = options.dogeNID || (this.net && this.net.peerMUID) || null;
+    // The cell constructs its ledger before netStarted() assigns peerMUID.
+    // Resolve the node ID lazily so opening an account after startup sees it.
+    this._nodeId = options.dogeNID || null;
     this.replicationTargets = options.replicationTargets === undefined ? 3 : options.replicationTargets;
     this._opening = new Map();
+  }
+
+  get nodeId() {
+    return this._nodeId || (this.net && this.net.peerMUID) || null;
+  }
+
+  set nodeId(value) {
+    this._nodeId = value || null;
   }
 
   _nodeIp() {
