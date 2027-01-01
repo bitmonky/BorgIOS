@@ -272,17 +272,24 @@ class BorgPortal {
       this.portals = [];
     }
   }
-  testConnect(url) {
-     url = `https://${url}`;
-     //console.log('trying url',url);
-     return new Promise((resolve) => {
+  testConnect(url,netName) {
+    url = `https://${url}`;
+    console.log(`testConnect(url):: `,netName,url);
+    return new Promise((resolve) => {
       const options = {
         method: 'HEAD',
         agent: new https.Agent({ rejectUnauthorized: false })
       };
 
-      const req = https.request(url, options, (res) => {
-        resolve(res.statusCode === 200);
+      const req = https.request(url, { ...options, timeout: 500 }, (res) => {
+        //console.log(url,res.statusCode);
+        resolve(res.statusCode === 200 || res.statusCode === 405);
+      });
+
+      req.on('timeout', () => {
+        console.log(`testConnect():: timeout `,netName,url);
+        req.destroy();
+        resolve(false);
       });
 
       req.on('error', () => resolve(false));
@@ -319,7 +326,7 @@ class BorgPortal {
 
       const target = `${host}:${port}`;
 
-      const isConnected = await this.testConnect(target);
+      const isConnected = await this.testConnect(target, netName);
 
       if (isConnected) {
         //console.log(`Successful HTTPS connection: ${target}`);
@@ -5246,27 +5253,29 @@ class PeerTreeNet extends  EventEmitter {
      }
      const j = r.borgToken;
 
-/*   PROPOSED MSG TAMPERING TEST. 
+     // Verify the message-bound hash.  A timestamp is mandatory: falling back
+     // to Date.now() here would never match a token created a few ms earlier.
      const msg = r.msg;
-  
-     // NEW: Verify message hash
+     if (!msg || typeof msg !== 'object') {
+       return { result:false, msg:'Message envelope missing' };
+     }
+     if (msg.timestamp === undefined || msg.timestamp === null) {
+       return { result:false, msg:'Message timestamp missing' };
+     }
      const fullMessage = JSON.stringify({
        req: msg.req || 'unknown',
        data: msg.data || msg,
-       timestamp: msg.timestamp || Date.now()
+       timestamp: msg.timestamp
      });
-  
      const calculatedHash = crypto.createHash('sha256')
        .update(fullMessage)
        .digest('hex');
-  
-     if (j.msgHash !== calculatedHash) {
-       console.error('❌ Message tampered!');
+     if (!j.msgHash || j.msgHash !== calculatedHash) {
+       console.error('Message tampered!');
        console.error(`  Expected: ${j.msgHash}`);
        console.error(`  Got:      ${calculatedHash}`);
        return { result: false, msg: 'Message tampered with' };
      }
-*/
 
      // Validate timestamp
      const tokTime = Number(j.reqTime);
@@ -5316,7 +5325,7 @@ class PeerTreeNet extends  EventEmitter {
 
      // Verify signature
      const publicKey = ec.keyFromPublic(j.pubKey, 'hex');
-     const msgHash   = this.calculateHash(j.sesTok);
+     const msgHash   = this.calculateHash(`${j.sesTok}-${j.msgHash}`);
 
      const vf = {
        result : publicKey.verify(msgHash, j.sesSig),
@@ -5447,20 +5456,31 @@ class PeerTreeNet extends  EventEmitter {
        });
      });
    }
-   getBorgToken(){
-     const reqId   = crypto.randomUUID();
-     const reqTime = Date.now();
-     const btok    = `${this.peerMUID}-${reqTime}-${reqId}`;
+    getBorgToken(msg=null){
+      const reqId   = crypto.randomUUID();
+      const reqTime = Date.now();
+      const btok    = `${this.peerMUID}-${reqTime}-${reqId}`;
+      let msgHash   = null;
+      if (msg && typeof msg === 'object') {
+        if (msg.timestamp === undefined || msg.timestamp === null) msg.timestamp = reqTime;
+        msgHash = this.calculateHash(JSON.stringify({
+          req: msg.req || 'unknown',
+          data: msg.data || msg,
+          timestamp: msg.timestamp
+        }));
+      }
+      const signedPayload = msgHash ? `${btok}-${msgHash}` : btok;
 
-     const borgToken = {
-       reqId   : reqId,
+      const borgToken = {
+        reqId   : reqId,
        reqTime : reqTime,
        Address : this.peerMUID,
-       sesTok  : btok,
-       pubKey  : this.publicKey,
-       sesSig  : this.signToken(btok),
-     }
-     return borgToken;
+        sesTok  : btok,
+        pubKey  : this.publicKey,
+        sesSig  : this.signToken(signedPayload),
+      }
+      if (msgHash) borgToken.msgHash = msgHash;
+      return borgToken;
    }
    signToken(btok) {
      const sig = this.signingKey.sign(this.calculateHash(btok), 'base64');

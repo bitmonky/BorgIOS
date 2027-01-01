@@ -19,6 +19,8 @@
  */
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const EC = require('elliptic').ec;
 const ec = new EC('secp256k1');
 const bitcoin = require('bitcoinjs-lib');
@@ -33,6 +35,13 @@ const {
 } = require('./btraderCore.js');
 
 const CUSTODIAN_COUNT = 3;
+
+function uuidFromBin(value) {
+  if (typeof value === 'string') return value;
+  const hex = Buffer.from(value).toString('hex').padStart(32, '0').slice(-32);
+  return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' +
+         hex.slice(16, 20) + '-' + hex.slice(20);
+}
 
 function sha256(txt) {
   return crypto.createHash('sha256').update(txt).digest('hex');
@@ -145,16 +154,19 @@ function normalizeWallet(wallet) {
 }
 
 class BTraderEscrow {
-  constructor(organ) {
+  constructor(organ, options = {}) {
     this.organ = organ;
     this.net = organ.net;
     this.PTree = new BorgIOSptreeAPI(this.net);
     this.wallet = null;
     this.holding = null;          // { address, privateKey, mnemonic } if this node is a custodian
+    this.passFile = options.passFile || path.resolve(process.cwd(), 'keys', 'btraderEscrow.key');
+    this._passphrase = null;
     this.auditTimer = null;
     this.auditEvery = Number(process.env.BTRADER_ESCROW_AUDIT_MS) || 5 * 60 * 1000;
     this._ensurePromise = null;
     this.openingChecked = null;
+    this.lastOpeningError = null;
   }
 
   query(sql, params = []) {
@@ -162,25 +174,93 @@ class BTraderEscrow {
   }
 
   // Custodian key material is encrypted at rest (AES-256-GCM, PBKDF2-SHA256)
-  // with the node-local BTRADER_ESCROW_PASSPHRASE environment variable.
-  custodyPassphrase() {
-    return process.env.BTRADER_ESCROW_PASSPHRASE || '';
+  // with a passphrase kept in a node-local file (default
+  // keys/btraderEscrow.key, mode 0600).  The file is generated on first use.
+  // A legacy BTRADER_ESCROW_PASSPHRASE environment value is migrated into the
+  // file when present so PM2 environment configuration is no longer required.
+  _readPassphraseFile() {
+    let raw;
+    try {
+      raw = fs.readFileSync(this.passFile, 'utf8');
+    }
+    catch (err) {
+      if (err.code === 'ENOENT') return '';
+      throw err;
+    }
+    const pass = raw.trim();
+    if (!pass) throw new Error('BTrader escrow passphrase file is empty: ' + this.passFile);
+    try {
+      const stat = fs.statSync(this.passFile);
+      if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+        fs.chmodSync(this.passFile, 0o600);
+      }
+    }
+    catch (err) {
+      console.log('BTraderEscrow: could not secure passphrase file:', err.message);
+    }
+    return pass;
+  }
+
+  _writePassphraseFile(value) {
+    fs.mkdirSync(path.dirname(this.passFile), { recursive: true, mode: 0o700 });
+    let fd = null;
+    try {
+      fd = fs.openSync(this.passFile, 'wx', 0o600);
+      fs.writeFileSync(fd, value + '\n', { encoding: 'utf8' });
+      try { fs.fchmodSync(fd, 0o600); } catch (_) {}
+    }
+    catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch (_) {}
+      }
+    }
+    const stored = this._readPassphraseFile();
+    if (!stored) throw new Error('Unable to read BTrader escrow passphrase file: ' + this.passFile);
+    return stored;
+  }
+
+  custodyPassphrase(create = false) {
+    if (this._passphrase) return this._passphrase;
+    let pass = this._readPassphraseFile();
+    if (!pass) {
+      const envPass = String(process.env.BTRADER_ESCROW_PASSPHRASE || '').trim();
+      if (envPass) {
+        try {
+          pass = this._writePassphraseFile(envPass);
+          console.log('BTraderEscrow: migrated env passphrase to node-local file', this.passFile);
+        }
+        catch (err) {
+          console.log('BTraderEscrow: passphrase file migration:', err.message);
+        }
+        if (!pass) pass = envPass;
+      }
+      else if (create) {
+        pass = this._writePassphraseFile(crypto.randomBytes(32).toString('hex'));
+        console.log('BTraderEscrow: generated node-local passphrase file', this.passFile);
+      }
+    }
+    if (!pass) {
+      throw new Error('BTrader escrow passphrase is unavailable; missing ' + this.passFile);
+    }
+    this._passphrase = pass;
+    return pass;
   }
 
   // Both the private key and the mnemonic are encrypted together with
   // SecureMnemonicStorage (random salt + IV, AES-256-GCM).  Only the
   // ciphertext record is written to tblmrkEscrowCustody.tecSecret.
   encryptCustodySecret(address, privateKey, mnemonic) {
-    const pass = this.custodyPassphrase();
-    if (!pass) throw new Error('BTRADER_ESCROW_PASSPHRASE is not set');
+    const pass = this.custodyPassphrase(true);
     const store = new SecureMnemonicStorage(null);
     const plain = JSON.stringify({ address, privateKey, mnemonic: mnemonic || '' });
     return JSON.stringify(store.encryptMnemonic(plain, pass));
   }
 
   decryptCustodySecret(record) {
-    const pass = this.custodyPassphrase();
-    if (!pass) throw new Error('BTRADER_ESCROW_PASSPHRASE is not set');
+    const pass = this.custodyPassphrase(false);
     const store = new SecureMnemonicStorage(null);
     return JSON.parse(store.decryptMnemonic(JSON.parse(record), pass));
   }
@@ -190,7 +270,39 @@ class BTraderEscrow {
   // ------------------------------------------------------------------
   async init() {
     await this.loadLocal();
+    await this.repairDepositClaims();
     if (this.wallet) this.startAuditTimer();
+  }
+
+  // Repair confirmed deposits whose tedOrderId was cleared by the old
+  // broadcast-ack bug.  The sell order's msorEscrowTx is the authoritative
+  // link back to the deposit transaction.
+  async repairDepositClaims() {
+    try {
+      const rows = await this.query(
+        `SELECT d.tedTx, o.msorTranId
+           FROM tblmrkEscrowDeposit d
+           JOIN tblmrkSellOrder o ON o.msorEscrowTx = d.tedTx
+          WHERE d.tedOrderId IS NULL`
+      );
+      if (!Array.isArray(rows) || !rows.length) return 0;
+      let repaired = 0;
+      for (const row of rows) {
+        if (!row || !row.msorTranId || !row.tedTx) continue;
+        const result = await this.query(
+          `UPDATE tblmrkEscrowDeposit SET tedOrderId=?, tedUpdatedAt=?
+           WHERE tedTx=? AND tedOrderId IS NULL`,
+          [uuidFromBin(row.msorTranId), Date.now(), row.tedTx]
+        );
+        if (result && Number(result.affectedRows) === 1) repaired++;
+      }
+      if (repaired) console.log('BTraderEscrow.repairDepositClaims():: repaired', repaired, 'deposit claim(s)');
+      return repaired;
+    }
+    catch (err) {
+      console.log('BTraderEscrow.repairDepositClaims()::', err.message);
+      return 0;
+    }
   }
 
   async loadLocal() {
@@ -348,11 +460,12 @@ class BTraderEscrow {
 
   async storeOnCustodian(ip, walletKey) {
     const msg = {
-      req: 'btraderEscrowStore',
-      address: walletKey.address,
-      publicKey: walletKey.publicKey,
+      req       : 'btraderEscrowStore',
+      response  : 'btraderEscrowStoreResult',
+      address   : walletKey.address,
+      publicKey : walletKey.publicKey,
       privateKey: walletKey.privateKey,
-      mnemonic: walletKey.mnemonic
+      mnemonic  : walletKey.mnemonic
     };
     try {
       const reply = await withTimeout(this.net.reqReply.waitForReply(ip, msg), 7000, 'escrow store');
@@ -390,7 +503,12 @@ class BTraderEscrow {
       console.log('createWallet():: announce:', err.message);
     }
     try { await this.ensureOpeningBalance(); }
-    catch (err) { console.log('createWallet():: opening balance:', err.message); }
+    catch (err) {
+      console.log('createWallet():: opening balance:', err.message);
+    }
+    if (!this.openingChecked) {
+      console.log('createWallet():: opening balance pending:', this.lastOpeningError || 'peerPays did not accept opening balance');
+    }
     return wallet;
   }
 
@@ -409,6 +527,7 @@ class BTraderEscrow {
     try {
       const reply = await withTimeout(this.net.reqReply.waitForReply(ip, {
         req: 'btraderEscrowAudit',
+        response: 'btraderEscrowAuditResult',
         address: this.wallet.address,
         nonce
       }), 4000, 'escrow audit');
@@ -468,6 +587,7 @@ class BTraderEscrow {
     const asks = wallet.custodians.map((ip) =>
       withTimeout(this.net.reqReply.waitForReply(ip, {
         req: 'btraderEscrowSign',
+        response: 'btraderEscrowSignResult',
         address: wallet.address,
         payment
       }), 6000, 'escrow sign').then((reply) => {
@@ -506,6 +626,7 @@ class BTraderEscrow {
     try { auth = await this.signPaymentViaCustodians(payment); }
     catch (err) {
       console.log('ensureOpeningBalance():: signing:', err.message);
+      this.lastOpeningError = 'escrow signing failed: ' + err.message;
       return false;
     }
     const trans = { from: wallet.address, payment, auth, status: 0, nCopies: 3 };
@@ -514,11 +635,28 @@ class BTraderEscrow {
       const j = out && out.json;
       if (j && (j.result === 'tranOK' || /already exists/i.test(String(j.error || '')))) {
         this.openingChecked = wallet.address;
+        this.lastOpeningError = null;
         return true;
       }
-      console.log('ensureOpeningBalance()::', j && (j.error || j.result));
+      const transport = out && typeof out === 'object' ? out : {};
+      const rawBody = transport.raw ? String(transport.raw) : '';
+      const reason = j
+        ? (j.error || j.peerPays || j.result || 'peerPays rejected opening balance')
+        : (transport.error ||
+           (transport.status ? `HTTP ${transport.status}` : 'HTTP error'));
+      const where = transport.url
+        ? ` [${transport.url}${transport.status ? ` status ${transport.status}` : ''}]`
+        : '';
+      const bodySuffix = !j && rawBody ? ` body=${rawBody.slice(0, 200)}` : '';
+      this.lastOpeningError = 'peerPays: ' + reason + where + bodySuffix;
+      console.log('ensureOpeningBalance()::', this.lastOpeningError);
+      if (!j) {
+        console.log('ensureOpeningBalance():: peerPays transport',
+          transport.status, transport.error || '', transport.url || '', rawBody.slice(0, 500));
+      }
     } catch (err) {
       console.log('ensureOpeningBalance()::', err.message);
+      this.lastOpeningError = 'peerPays request failed: ' + err.message;
     }
     return false;
   }
@@ -571,7 +709,10 @@ class BTraderEscrow {
   // ------------------------------------------------------------------
   async acceptSellDeposit(data, orderId) {
     const wallet = await this.ensureWallet();
-    if (!(await this.ensureOpeningBalance())) throw new Error('ESCROW_ACCOUNT_NOT_READY');
+    if (!(await this.ensureOpeningBalance())) {
+      throw new Error('ESCROW_ACCOUNT_NOT_READY' +
+        (this.lastOpeningError ? ': ' + this.lastOpeningError : ''));
+    }
     const deposit = data && data.deposit;
     if (!deposit || !deposit.payment || !deposit.auth) throw new Error('SIGNED_DEPOSIT_REQUIRED');
     if (!verifySignedPayment(deposit)) throw new Error('INVALID_DEPOSIT_SIGNATURE');
@@ -590,6 +731,25 @@ class BTraderEscrow {
       const row = prior[0];
       if (row.tedStatus !== 'confirmed') throw new Error('DEPOSIT_' + String(row.tedStatus).toUpperCase());
       if (row.tedOrderId) throw new Error('DEPOSIT_ALREADY_USED');
+      const ordered = await this.query(
+        'SELECT msorTranId FROM tblmrkSellOrder WHERE msorEscrowTx=? LIMIT 1', [tx]
+      );
+      if (ordered.length) {
+        try {
+          const repaired = await this.query(
+            `UPDATE tblmrkEscrowDeposit SET tedOrderId=?, tedUpdatedAt=?
+             WHERE tedTx=? AND tedOrderId IS NULL`,
+            [uuidFromBin(ordered[0].msorTranId), Date.now(), tx]
+          );
+          if (repaired && Number(repaired.affectedRows) === 1) {
+            console.log('acceptSellDeposit():: repaired missing tedOrderId for', tx);
+          }
+        }
+        catch (err) {
+          console.log('acceptSellDeposit():: deposit claim repair:', err.message);
+        }
+        throw new Error('DEPOSIT_ALREADY_USED');
+      }
       const claim = await this.query(
         `UPDATE tblmrkEscrowDeposit SET tedOrderId=?, tedUpdatedAt=?
          WHERE tedTx=? AND tedStatus='confirmed' AND tedOrderId IS NULL`,
@@ -642,6 +802,13 @@ class BTraderEscrow {
   async releaseDepositClaim(tx, orderId) {
     if (!tx || !orderId) return;
     try {
+      const existing = await this.query(
+        'SELECT msorTranId FROM tblmrkSellOrder WHERE msorEscrowTx=? LIMIT 1', [tx]
+      );
+      if (existing.length) {
+        console.log('releaseDepositClaim():: order already exists; keeping claim for', orderId);
+        return;
+      }
       await this.query(
         `UPDATE tblmrkEscrowDeposit SET tedOrderId=NULL, tedUpdatedAt=?
          WHERE tedTx=? AND tedOrderId=?`,
@@ -740,6 +907,16 @@ class BTraderEscrow {
   }
 
   async handleOffer(payload) {
+    try {
+      this.custodyPassphrase(true);
+    }
+    catch (err) {
+      this.net.sendReply(payload.remIp, {
+        reqId: payload.reqId, response: 'btraderEscrowOfferResult', result: 'FAIL',
+        accept: false, error: err.message
+      });
+      return true;
+    }
     this.net.sendReply(payload.remIp, {
       reqId: payload.reqId, response: 'btraderEscrowOfferResult', result: 'OK', accept: true
     });

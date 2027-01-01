@@ -76,6 +76,17 @@ function sendJSON(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+// PtreeMultiReplyHandler.getReplies() returns an array of reply groups
+// ({ reply, nCopies }).  The single-node/root shortcut returns {result:'NOBODY'}.
+// Treat a non-empty array of OK replies as delivery success.
+function broadcastAccepted(result) {
+  if (!result) return false;
+  if (Array.isArray(result)) {
+    return result.some((group) => group && group.reply && group.reply.result === 'OK');
+  }
+  return result.result === 'OK' || result.result === 'NOBODY';
+}
+
 // ---------------------------------------------------------
 // Organism Object
 // ---------------------------------------------------------
@@ -97,6 +108,7 @@ class BTraderOrganObj {
     this.ordBookReady = this.ordBookStart();
     this.escrow    = new BTraderEscrow(this);
     this.escrow.init().catch((err) => console.log('BTraderEscrow.init():: ', err.message));
+    this._orderLocks = new Map();
     //setTimeout(()=> {this.testSendFile();},10*1000);
   }
 
@@ -107,6 +119,21 @@ class BTraderOrganObj {
     return new Promise((resolve, reject) => {
       this.db.query(sql, params, (err, rows) => err ? reject(err) : resolve(rows));
     });
+  }
+  async _withOrderLock(key, fn) {
+    if (!this._orderLocks) this._orderLocks = new Map();
+    const previous = this._orderLocks.get(key) || Promise.resolve();
+    let release;
+    const current = previous.catch(() => {}).then(() => new Promise((resolve) => { release = resolve; }));
+    this._orderLocks.set(key, current);
+    await previous.catch(() => {});
+    try {
+      return await fn();
+    }
+    finally {
+      release();
+      if (this._orderLocks.get(key) === current) this._orderLocks.delete(key);
+    }
   }
   async loadOrderBookFromSQL() {
     const [buys, sells] = await Promise.all([
@@ -346,7 +373,7 @@ class BTraderOrganObj {
       console.log(`doHandlePlaceBuy():: bcasting: `, msg);
 
       const doTry = await this.net.bcastMgr.getReplies(msg);
-      if (!doTry || (doTry.result !== 'OK' && doTry.result !== 'NOBODY')) {
+      if (!broadcastAccepted(doTry)) {
         return { ok: false, error: 'ORDER_BROADCAST_FAILED' };
       }
 
@@ -364,8 +391,30 @@ class BTraderOrganObj {
     }
   }
   async handlePlaceBuy(remIp, j) {
+    const order = j && j.order;
+    if (!order || !order.mborTranId) return await this._handlePlaceBuy(remIp, j);
+    return await this._withOrderLock('buy:' + order.mborTranId,
+      () => this._handlePlaceBuy(remIp, j));
+  }
+  async _handlePlaceBuy(remIp, j) {
     const o = j.order;
     const reqId = j.reqId || (j.msg && j.msg.reqId);
+
+    // The sender's own bcast echo and doHandlePlaceBuy()'s explicit local
+    // insert both reach this method.  Treat the second one as an idempotent
+    // acknowledgement instead of creating a duplicate order.
+    const existing = this.buys.find((buy) => buy.mborTranId === o.mborTranId);
+    if (existing) {
+      if (remIp !== 'localhost') {
+        this.net.sendReply(remIp, {
+          reqId,
+          response: 'placeBuyOrderResult',
+          result: 'OK',
+          jsonResData: { orderId: o.mborTranId }
+        });
+      }
+      return remIp === 'localhost' ? { result: 'OK', orderId: o.mborTranId } : true;
+    }
 
     // 1. Insert into SQL (with error handling)
     const sql = `
@@ -485,7 +534,7 @@ class BTraderOrganObj {
       };
 
       const doTry = await this.net.bcastMgr.getReplies(msg);
-      if (!doTry || (doTry.result !== 'OK' && doTry.result !== 'NOBODY')) {
+      if (!broadcastAccepted(doTry)) {
         await this.escrow.releaseDepositClaim(deposit.tx, orderId);
         return { ok: false, error: 'ORDER_BROADCAST_FAILED' };
       }
@@ -508,8 +557,30 @@ class BTraderOrganObj {
     }
   }
   async handlePlaceSell(remIp, j) {
+    const order = j && j.order;
+    if (!order || !order.msorTranId) return await this._handlePlaceSell(remIp, j);
+    return await this._withOrderLock('sell:' + order.msorTranId,
+      () => this._handlePlaceSell(remIp, j));
+  }
+  async _handlePlaceSell(remIp, j) {
     const o = j.order;
     const reqId = j.reqId || (j.msg && j.msg.reqId);
+
+    // Own-broadcast echo and the initiator's explicit local insert both reach
+    // here.  A retry/echo for the same order must acknowledge, not insert twice
+    // or release the escrow claim.
+    const existing = this.sells.find((sell) => sell.msorTranId === o.msorTranId);
+    if (existing) {
+      if (remIp !== 'localhost') {
+        this.net.sendReply(remIp, {
+          reqId,
+          response: 'placeSellOrderResult',
+          result: 'OK',
+          jsonResData: { orderId: o.msorTranId }
+        });
+      }
+      return remIp === 'localhost' ? { result: 'OK', orderId: o.msorTranId } : true;
+    }
 
     // 1. Insert into SQL (with error handling)
     const sql = `
@@ -542,6 +613,18 @@ class BTraderOrganObj {
       });
     } 
     catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY') {
+        console.log('handlePlaceSell():: duplicate order', o.msorTranId);
+        if (remIp !== 'localhost') {
+          this.net.sendReply(remIp, {
+            reqId,
+            response: 'placeSellOrderResult',
+            result: 'OK',
+            jsonResData: { orderId: o.msorTranId }
+          });
+        }
+        return remIp === 'localhost' ? { result: 'OK', orderId: o.msorTranId } : true;
+      }
       console.error("SQL ERROR (Sell Insert):", err);
 
       // Remote peer → send FAIL reply
@@ -954,7 +1037,66 @@ class BTraderOrganObj {
     }
     return null;
   }
+  async _loadCancelledOrder(data) {
+    const { token, currency } = this._orderPairFilter(data);
+    const userId = data && data.userId;
+    const orderId = data && data.orderId;
+    if (!userId || !orderId) return null;
+    const sides = data.side === 'buy' ? ['buy'] : (data.side === 'sell' ? ['sell'] : ['buy', 'sell']);
+
+    for (const side of sides) {
+      if (side === 'buy') {
+        const rows = await this.query(
+          `SELECT mborID,mborTranId,mborUID,mborToken,mborCurrency,mborMax,mborAmt,mborFillAmt,mborFilled,mborTradeCanceled
+           FROM tblmrkBuyOrder
+           WHERE mborTranId=? AND mborUID=? AND mborTradeCanceled IS NOT NULL LIMIT 1`,
+          [uuidToBin(orderId), userId]
+        );
+        const row = Array.isArray(rows) && rows[0];
+        if (!row) continue;
+        if (row.mborToken !== token || (row.mborCurrency || '') !== currency) continue;
+        return {
+          side: 'buy',
+          order: {
+            ...row,
+            mborTranId : binToUuid(row.mborTranId),
+            mborMax    : toFixed9(row.mborMax || '0', 'buy price'),
+            mborAmt    : toFixed9(row.mborAmt || '0', 'buy amount'),
+            mborFillAmt: toFixed9(row.mborFillAmt || '0', 'buy filled amount'),
+            mborCurrency: row.mborCurrency || ''
+          }
+        };
+      }
+
+      const rows = await this.query(
+        `SELECT msorID,msorTranId,msorUID,msorToken,msorCurrency,msorMin,msorAmtGP,msorAllocated,msorFilled,msorTradeCanceled,msorEscrowTx
+         FROM tblmrkSellOrder
+         WHERE msorTranId=? AND msorUID=? AND msorTradeCanceled IS NOT NULL LIMIT 1`,
+        [uuidToBin(orderId), userId]
+      );
+      const row = Array.isArray(rows) && rows[0];
+      if (!row) continue;
+      if (row.msorToken !== token || (row.msorCurrency || '') !== currency) continue;
+      return {
+        side: 'sell',
+        order: {
+          ...row,
+          msorTranId : binToUuid(row.msorTranId),
+          msorMin    : toFixed9(row.msorMin || '0', 'sell price'),
+          msorAmtGP  : toFixed9(row.msorAmtGP || '0', 'sell amount'),
+          msorAllocated: toFixed9(row.msorAllocated || '0', 'sell filled amount'),
+          msorCurrency: row.msorCurrency || '',
+          msorEscrowTx: row.msorEscrowTx || null
+        }
+      };
+    }
+    return null;
+  }
   async _cancelLocalOrder(data) {
+    const orderId = data && data.orderId;
+    return await this._withOrderLock('cancel:' + orderId, () => this._cancelLocalOrderLocked(data));
+  }
+  async _cancelLocalOrderLocked(data) {
     await this.waitUntilReady();
     const { token, currency } = this._orderPairFilter(data);
     const userId = data && data.userId;
@@ -963,6 +1105,13 @@ class BTraderOrganObj {
 
     const found = this._findOwnedOpenOrder(data);
     if (!found) {
+      const prior = await this._loadCancelledOrder(data);
+      if (prior) {
+        return {
+          ok: true, result: true, orderId: orderIdToCancel, side: prior.side,
+          token, currency, alreadyCancelled: true, order: prior.order
+        };
+      }
       return { ok: false, result: false, error: 'Order not found, already closed, or not owned by wallet' };
     }
     const table = found.side === 'buy' ? 'tblmrkBuyOrder' : 'tblmrkSellOrder';
@@ -975,11 +1124,25 @@ class BTraderOrganObj {
       [new Date(), uuidToBin(orderIdToCancel), userId]
     );
     if (!result || Number(result.affectedRows) !== 1) {
+      const prior = await this._loadCancelledOrder({ ...data, side: found.side });
+      if (prior) {
+        const list = found.side === 'buy' ? this.buys : this.sells;
+        const index = list.findIndex((o) =>
+          (found.side === 'buy' ? o.mborTranId : o.msorTranId) === orderIdToCancel);
+        if (index !== -1) list.splice(index, 1);
+        return {
+          ok: true, result: true, orderId: orderIdToCancel, side: found.side,
+          token, currency, alreadyCancelled: true, order: prior.order
+        };
+      }
       return { ok: false, result: false, error: 'Order was already filled or cancelled' };
     }
     if (found.side === 'buy') this.buys.splice(found.index, 1);
     else this.sells.splice(found.index, 1);
-    return { ok: true, result: true, orderId: orderIdToCancel, side: found.side, token, currency };
+    return {
+      ok: true, result: true, orderId: orderIdToCancel, side: found.side,
+      token, currency, order: found.order
+    };
   }
   async doHandleCancelOrder(j, data) {
     await this.waitUntilReady();
@@ -990,30 +1153,50 @@ class BTraderOrganObj {
     }
     if (!data || !data.orderId) throw new Error('orderId is required');
 
-    const found = this._findOwnedOpenOrder(data);
+    let found = this._findOwnedOpenOrder(data);
+    let result = null;
     if (!found) {
-      return { ok: false, result: false, error: 'Order not found, already closed, or not owned by wallet' };
+      // The initiator's own broadcast echo may have already cancelled and
+      // removed the order from the in-memory book.  Recognise that state and
+      // continue to the escrow refund instead of returning a generic error.
+      const prior = await this._loadCancelledOrder(data);
+      if (!prior) {
+        return { ok: false, result: false, error: 'Order not found, already closed, or not owned by wallet' };
+      }
+      found = { side: prior.side, order: prior.order, index: -1 };
+      result = {
+        ok: true, result: true, orderId: data.orderId, side: found.side,
+        token, currency, alreadyCancelled: true, order: prior.order
+      };
     }
-    const payload = { userId, orderId: data.orderId, token, currency, side: found.side };
-    const msg = { req: 'cancelOrder', response: 'cancelOrderResult', data: payload };
-    try {
-      await this.net.bcastMgr.getReplies(msg);
+    else {
+      const payload = { userId, orderId: data.orderId, token, currency, side: found.side };
+      const msg = { req: 'cancelOrder', response: 'cancelOrderResult', data: payload };
+      try {
+        await this.net.bcastMgr.getReplies(msg);
+      }
+      catch (err) {
+        console.error('doHandleCancelOrder():: broadcast failed:', err);
+      }
+      result = await this._cancelLocalOrder(payload);
     }
-    catch (err) {
-      console.error('doHandleCancelOrder():: broadcast failed:', err);
-    }
-    const result = await this._cancelLocalOrder(payload);
 
     // Sell orders hold the seller's SHELLS in the BTrader escrow wallet.
     // Return whatever was not filled to the seller.  Only the node that ran
     // the cancel refunds; peers only apply the cancel broadcast.
     if (result && result.ok && found.side === 'sell' && this.escrow) {
       try {
-        result.refund = await this.escrow.refundSell(found.order);
+        result.refund = await this.escrow.refundSell(result.order || found.order);
       }
       catch (err) {
         console.error('doHandleCancelOrder():: escrow refund failed:', err.message);
         result.refund = { ok: false, error: err.message };
+      }
+      if (!result.refund || result.refund.ok !== true) {
+        result.ok = false;
+        result.result = false;
+        result.error = 'CANCEL_REFUND_FAILED: ' +
+          ((result.refund && result.refund.error) || 'escrow refund failed');
       }
     }
     return result;

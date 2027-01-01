@@ -7,6 +7,14 @@ const http = require("http");
 const https = require("https");
 const { URL } = require("url");
 
+// BTrader cells usually run without a local peerPaysCell.  PeerTree's portal
+// falls back to localhost:80 when the local registry has no entry for a
+// service, so seed the live peerPays endpoints when that entry is missing.
+const PEERPAYS_PORTAL_SEED = Object.freeze({
+  recpPort: 13392,
+  ips: ['172.105.22.200', '172.105.110.34', '139.177.195.184']
+});
+
 function formatAmount(amount) {
   const s = String(amount);
   let [intPart, decPart = ""] = s.split(".");
@@ -21,6 +29,19 @@ class BorgIOSptreeAPI {
   constructor(net) {
     this.net = net;
     this.PTC_maxWordLength = 45;
+    this._seedPeerPaysPortal();
+  }
+
+  _seedPeerPaysPortal() {
+    const portal = this.net && this.net.portal;
+    if (!portal || !Array.isArray(portal.portals)) return;
+    if (portal.portals.some((p) => p && p.netName === 'peerPaysCell')) return;
+    portal.portals.push({
+      netName: 'peerPaysCell',
+      recpPort: PEERPAYS_PORTAL_SEED.recpPort,
+      activeNodes: PEERPAYS_PORTAL_SEED.ips.map((ip) => ({ ip, date: Date.now() }))
+    });
+    console.log('BorgIOSptreeAPI: seeded missing peerPaysCell portal entry');
   }
 
   // ------------------------------------------------------------
@@ -46,6 +67,15 @@ class BorgIOSptreeAPI {
 
   async _httpRequestRaw(url, { method = "GET", headers = {} } = {}, body = null, timeout = 180000) {
     return new Promise((resolve) => {
+      let finished = false;
+      let timer = null;
+      const finish = (value) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        resolve(value);
+      };
+
       const urlObj = new URL(url);
       const lib = urlObj.protocol === "https:" ? https : http;
 
@@ -66,13 +96,22 @@ class BorgIOSptreeAPI {
           const raw = Buffer.concat(chunks).toString("utf8");
           let json = null;
           try { json = JSON.parse(raw); } catch {}
-          resolve({ error: false, status: res.statusCode, url, raw, json });
+          finish({ error: false, status: res.statusCode, url, raw, json });
         });
       });
 
-      req.on("error", (err) => {
-        resolve({ error: err.message, status: null, url, raw: null, json: null });
+      req.on("timeout", () => {
+        req.destroy();
+        finish({ error: "timeout", status: null, url, raw: null, json: null });
       });
+      req.on("error", (err) => {
+        const detail = err.code ? `${err.code}: ${err.message}` : (err.message || String(err));
+        finish({ error: detail, status: null, url, raw: null, json: null });
+      });
+      timer = setTimeout(() => {
+        req.destroy();
+        finish({ error: "timeout", status: null, url, raw: null, json: null });
+      }, Number(timeout) + 500);
 
       if (body) req.write(body);
       req.end();
@@ -83,7 +122,7 @@ class BorgIOSptreeAPI {
     const service = await this._selectPortal(portalName,'POST');
     const url = this._buildURL(service);
 
-    msgObj.borgToken = this.net.getBorgToken();
+    msgObj.borgToken = this.net.getBorgToken(msgObj.msg);
 
     const body = JSON.stringify(msgObj);
     return this._httpRequestRaw(
@@ -660,4 +699,3 @@ class BorgIOSptreeAPI {
 }
 
 module.exports.BorgIOSptreeAPI = BorgIOSptreeAPI;
-

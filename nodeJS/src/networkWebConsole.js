@@ -40,7 +40,6 @@ class MkyWebConsole {
             if (j.req){
               if (j.req == 'hello'){
                  res.end(JSON.stringify({result:true,response:"helloBack"}));
-                 return;
               }
               if (this.db){
                 //this.dbMon.handleReq(j,res);

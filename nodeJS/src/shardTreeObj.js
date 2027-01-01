@@ -236,7 +236,8 @@ class shardTreeCellReceptor{
           let j = {
             borgToken : borgToken,
             msg       : {
-              req : 'storeToken'
+              req       : 'storeToken',
+              timestamp : borgToken.reqTime
             }
           }
 

@@ -16,6 +16,7 @@ const mysql        = require('mysql');
 const schedule     = require('node-schedule');
 const {MkyWebConsole} = require('./networkWebConsole.js');
 const {pcrypt}        = require('./peerCrypt');
+const {sumConfirmedHistory} = require('./peerPaysBalance.js');
 
 addslashes  = require ('./addslashes');
 
@@ -57,6 +58,13 @@ function amountFromUnits(units) {
   const abs = negative ? -units : units;
   const padded = abs.toString().padStart(10, '0');
   return (negative ? '-' : '') + padded.slice(0, -9) + '.' + padded.slice(-9);
+}
+
+function ledgerSortDesc(a, b) {
+  const at = Number(a && a.pledUnixTime) || 0;
+  const bt = Number(b && b.pledUnixTime) || 0;
+  if (at !== bt) return bt - at;
+  return String((b && b.pledTx) || '').localeCompare(String((a && a.pledTx) || ''));
 }
 
 /*********************************************
@@ -517,7 +525,9 @@ class peerPaysCellReceptor{
     const tranList = await this.peer.receptorReqUserTransactions(j);
     const result = {
       result       : tranList.result,
-      transactions : Array.from(tranList.transactions.values()),
+      // Each peer returns only its local sorted slice.  The merged Map keeps
+      // arrival order, so sort the combined set here before returning it.
+      transactions : Array.from(tranList.transactions.values()).sort(ledgerSortDesc),
       warnings     : tranList.warnings
     }
     res.end(JSON.stringify(result));
@@ -700,6 +710,11 @@ class peerPaysObj {
       await this.resetDb();
     }
   }
+  _ledgerQuery(sql, params = []) {
+    return new Promise((resolve, reject) => {
+      con.query(sql, params, (err, result) => err ? reject(err) : resolve(result));
+    });
+  }
   /****************************************************************
   Local Modules
   =================================================================
@@ -876,8 +891,9 @@ class peerPaysObj {
         balance : null,
         include : 'self'
      }
-     var SQL = `SELECT pledToAdr,pledFromAdr,pledToBalance,pledFrBalance, pledUnixTime from pLedger  
-        where (pledToAdr = '${j.user}' or pledFromAdr = '${j.user}') and pledTxStatus = 1 order by pledUnixTime desc limit 1`;
+     var SQL = `SELECT pledToAdr,pledFromAdr,pledToBalance,pledFrBalance, pledUnixTime from pLedger
+        where (pledToAdr = '${j.user}' or pledFromAdr = '${j.user}') and pledTxStatus = 1
+        order by pledUnixTime desc, pledID desc limit 1`;
 
      con.query(SQL , async(err, result,fields)=>{
        if (err){
@@ -906,8 +922,9 @@ class peerPaysObj {
         transactions : null,
         include      : 'self'
      }
-     var SQL = `SELECT * from pLedger
-        where (pledToAdr = '${j.user}' or pledFromAdr = '${j.user}') and pledTxStatus = 1 order by pledUnixTime desc `;
+    var SQL = `SELECT * from pLedger
+    where (pledToAdr = '${j.user}' or pledFromAdr = '${j.user}') and pledTxStatus = 1
+    order by pledUnixTime desc, pledID desc`;
 
      con.query(SQL , async(err, result,fields)=>{
        if (err){
@@ -953,111 +970,125 @@ class peerPaysObj {
       });
     });
   }
-  async doMakeUserTrans(j,remIp){  //verifyAndInsertTransaction(j, remIp) {
-    // 1. Verify the signature
-    const isSignatureValid = this.verifySignature(j.trans.payment,j.trans.auth);
-    if (!isSignatureValid) {
-        console.log('Invalid signature. Transaction rejected.',isSignatureValid);
+  async doMakeUserTrans(j, remIp) {
+    // Only one new transaction may enter the balance-check/insert critical
+    // section at a time on this peer.  Without this queue, concurrent deposits
+    // read the same pre-insert balance and overwrite each other's snapshot.
+    if (!this._txQueue) this._txQueue = Promise.resolve();
+    const previous = this._txQueue;
+    let release;
+    this._txQueue = new Promise((resolve) => { release = resolve; });
+    await previous.catch(() => {});
+    try {
+      await this._doMakeUserTrans(j, remIp);
+    }
+    catch (err) {
+      console.log('doMakeUserTrans()::', err.message || err);
+      try {
         this.net.sendReply(remIp, {
-            req     : 'makeUserTransRes', 
-            reqId   : j.reqId,
-            status  : 'error',
-            message : 'Invalid signature'
+          req: 'makeUserTransRes', reqId: j.reqId, status: 'error',
+          message: 'Database error'
         });
-        return;
+      } catch (_) {}
+    }
+    finally {
+      release();
+    }
+  }
+
+  async _doMakeUserTrans(j, remIp) {
+    // 1. Verify the signature
+    const isSignatureValid = this.verifySignature(j.trans.payment, j.trans.auth);
+    if (!isSignatureValid) {
+      console.log('Invalid signature. Transaction rejected.', isSignatureValid);
+      this.net.sendReply(remIp, {
+        req: 'makeUserTransRes', reqId: j.reqId,
+        status: 'error', message: 'Invalid signature'
+      });
+      return;
     }
 
     // 2. Check if the transaction already exists
-    const checkSQL = `
-        SELECT COUNT(*) AS count 
-        FROM pLedger 
-        WHERE pledTx = '${j.trans.auth.tx}';
-    `;
+    let result;
+    try {
+      result = await this._ledgerQuery(
+        'SELECT COUNT(*) AS count FROM pLedger WHERE pledTx = ?',
+        [j.trans.auth.tx]
+      );
+    }
+    catch (err) {
+      console.log('Error checking for duplicate transaction: ', err);
+      this.net.sendReply(remIp, {
+        req: 'makeUserTransRes', reqId: j.reqId,
+        status: 'error', message: 'Database error'
+      });
+      return;
+    }
 
-    con.query(checkSQL, async (err, result) => {
-        if (err) {
-            console.log('Error checking for duplicate transaction: ', err);
-            this.net.sendReply(remIp, {
-                req    : 'makeUserTransRes',
-                reqId  : j.reqId,
-                statusv: 'error',
-                message: 'Database error'
-            });
-            return;
-        }
+    if (result[0].count > 0) {
+      console.log('Transaction already exists. Duplicate rejected.');
+      this.net.sendReply(remIp, {
+        req: 'makeUserTransRes', reqId: j.reqId,
+        status: 'error', message: 'Duplicate transaction'
+      });
+      return;
+    }
 
-        if (result[0].count > 0) {
-            console.log('Transaction already exists. Duplicate rejected.');
-            this.net.sendReply(remIp, {
-                req    : 'makeUserTransRes',
-                reqId  : j.reqId,
-                status : 'error',
-                message: 'Duplicate transaction'
-            });
-            return;
-        }
+    // 3. Get transaction user current balances
+    const bFrom = await this.receptorReqUserBalance(j);
 
-        // 3. Get Transantion User Current Balances
-        const bFrom = await this.receptorReqUserBalance(j);
+    // Check for opening balance
+    if (bFrom.confirms == 0 && j.trans.payment.to === j.trans.payment.from &&
+        j.trans.payment.amount === '0.000000000') {
+      console.log('Inserting New Borg User opening account');
+      j.trans.payment.toBalance = '0.000000000';
+      j.trans.payment.frBalance = '0.000000000';
+      await this.doInsertTransaction(j, remIp);
+      return;
+    }
 
-        // Check for opening balance   
+    const bTo = await this.receptorReqUserBalance(j, j.trans.payment.to);
 
-        if (bFrom.confirms == 0 && j.trans.payment.to === j.trans.payment.from && j.trans.payment.amount === '0.000000000'){
-          console.log('Inserting New Borg User opening account');
-          j.trans.payment.toBalance = '0.000000000';
-          j.trans.payment.frBalance = '0.000000000';
-          this.doInsertTransaction(j, remIp);
-          return;
-        }
-  
-        const bTo   = await this.receptorReqUserBalance(j,j.trans.payment.to);
+    if (bFrom.confirms == 0 || bTo.confirms == 0) {
+      console.log('Transaction Rejected Reason - NOCONF.');
+      this.net.sendReply(remIp, {
+        req: 'makeUserTransRes', reqId: j.reqId,
+        status: 'error', message: 'NOCONF'
+      });
+      return;
+    }
 
-        if (bFrom.confirms == 0 || bTo.confirms == 0){
-          console.log('Transaction Rejected Reason - NOCONF.');
-          this.net.sendReply(remIp, {
-            req     : 'makeUserTransRes',
-            reqId   : j.reqId,
-            status  : 'error',
-            message : 'NOCONF'
-          });
-          return;
-        }
+    const fromUnits   = amountToUnits(bFrom.balance);
+    const toUnits     = amountToUnits(bTo.balance);
+    const amountUnits = amountToUnits(j.trans.payment.amount);
 
-        const fromUnits   = amountToUnits(bFrom.balance);
-        const toUnits     = amountToUnits(bTo.balance);
-        const amountUnits = amountToUnits(j.trans.payment.amount);
+    if (fromUnits === null || toUnits === null || amountUnits === null) {
+      console.log('Transaction Rejected Reason - BAD_AMOUNT.');
+      this.net.sendReply(remIp, {
+        req: 'makeUserTransRes', reqId: j.reqId,
+        status: 'error', message: 'BAD_AMOUNT'
+      });
+      return;
+    }
 
-        if (fromUnits === null || toUnits === null || amountUnits === null){
-            console.log('Transaction Rejected Reason - BAD_AMOUNT.');
-            this.net.sendReply(remIp, {
-                req     : 'makeUserTransRes',
-                reqId   : j.reqId,
-                status  : 'error',
-                message : 'BAD_AMOUNT'
-            });
-            return;
-        }
+    if (fromUnits < amountUnits) {
+      console.log('Transaction Rejected Reason - NSF.');
+      this.net.sendReply(remIp, {
+        req: 'makeUserTransRes', reqId: j.reqId,
+        status: 'error', message: 'NSF'
+      });
+      return;
+    }
 
-        if (fromUnits < amountUnits){
-            console.log('Transaction Rejected Reason - NSF.');
-            this.net.sendReply(remIp, {
-                req     : 'makeUserTransRes',
-                reqId   : j.reqId,
-                status  : 'error',
-                message : 'NSF'
-            });
-            return;
-        }
+    // Exact 9-decimal arithmetic: the DECIMAL(29,9) values may arrive as
+    // strings (or already-rounded Numbers), so never compare/subtract them
+    // as JavaScript Numbers.
+    j.trans.payment.frBalance = amountFromUnits(fromUnits - amountUnits);
+    j.trans.payment.toBalance = amountFromUnits(toUnits + amountUnits);
 
-        // Exact 9-decimal arithmetic: the DECIMAL(29,9) values may arrive as
-        // strings (or already-rounded Numbers), so never compare/subtract them
-        // as JavaScript Numbers.
-        j.trans.payment.frBalance = amountFromUnits(fromUnits - amountUnits);
-        j.trans.payment.toBalance = amountFromUnits(toUnits + amountUnits);
-
-        // 4. If signature is valid and transaction is not a duplicate, insert it
-        this.doInsertTransaction(j, remIp);
-    });
+    // 4. Signature valid, not a duplicate, and balance was computed while
+    // holding the local transaction queue.
+    await this.doInsertTransaction(j, remIp);
   }
 
   // Helper function to verify the signature
@@ -1090,41 +1121,41 @@ class peerPaysObj {
   }
   doInsertTransaction(j, remIp) {
     console.log(j);
-    var SQL = `
+    const SQL = `
         INSERT INTO pLedger (
-            pledPacID, pledTx, pledToAdr, pledFromAdr, pledAmount, 
-            pledUnixTime, pledDate, pledToBalance,pledFrBalance, pledTxStatus, 
+            pledPacID, pledTx, pledToAdr, pledFromAdr, pledAmount,
+            pledUnixTime, pledDate, pledToBalance,pledFrBalance, pledTxStatus,
             pledSignature, pledSignKey
-        ) VALUES (
-            ${j.trans.payment.pacID}, '${j.trans.auth.tx}', '${j.trans.payment.to}', '${j.trans.payment.from}', 
-            ${j.trans.payment.amount}, ${j.trans.payment.unixTime}, '${j.trans.payment.date}', 
-            ${j.trans.payment.toBalance},${j.trans.payment.frBalance}, 0, '${j.trans.auth.signature}', 
-            '${j.trans.auth.pubKey}'
-        );
-    `;
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`;
+    const params = [
+      j.trans.payment.pacID, j.trans.auth.tx, j.trans.payment.to, j.trans.payment.from,
+      j.trans.payment.amount, j.trans.payment.unixTime, j.trans.payment.date,
+      j.trans.payment.toBalance, j.trans.payment.frBalance,
+      j.trans.auth.signature, j.trans.auth.pubKey
+    ];
 
     console.log('doInsertTransaction: ' + SQL, j);
 
-    con.query(SQL, async (err, result, fields) => {
+    return new Promise((resolve, reject) => {
+      con.query(SQL, params, (err, result) => {
         if (err) {
-            console.log('Error inserting into pLedger: ', err);
-            this.net.sendReply(remIp, {
-                req     : 'makeUserTransRes',
-                reqId   : j.reqId,
-                status  : 'error',
-                message : 'Database error'
-            });
+          console.log('Error inserting into pLedger: ', err);
+          this.net.sendReply(remIp, {
+            req: 'makeUserTransRes', reqId: j.reqId,
+            status: 'error', message: 'Database error'
+          });
+          resolve(false);
         } else {
-            console.log('Transaction inserted successfully:', result);
-            this.net.sendReply(remIp, {
-                req        : 'makeUserTransRes',
-                reqId      : j.reqId,
-                status     : 'success',
-                insertedId : result.insertId
-            });
+          console.log('Transaction inserted successfully:', result);
+          this.net.sendReply(remIp, {
+            req: 'makeUserTransRes', reqId: j.reqId,
+            status: 'success', insertedId: result.insertId
+          });
+          resolve(true);
         }
+      });
     });
-  }  
+  }
   composeRepoSig(j){
     var sig = {
       pubKey    : j.repoPubKey,
@@ -1351,87 +1382,22 @@ class peerPaysObj {
       });
     });
   }
-  receptorReqUserBalance(j,adrTo=null){
-    console.log('receptorReqUserBalance',j,'adrTo:',adrTo);
-    return new Promise( (resolve,reject)=>{
-       const reqId      = crypto.randomUUID();
-       var   curBalance = 0;
-       var mkyReply = null;
-       var bal = {
-         balance  : curBalance,
-         time     : 0,
-         confirms : 0
-      }
-      const gtime = setTimeout( ()=>{
-        console.log('PeerPay GetUserBalance Request Timeout:');
-        this.net.removeListener('mkyReply', mkyReply);
-        resolve(bal);
-      },1500);
+  async receptorReqUserBalance(j, adrTo = null) {
+    let reqAdr = j && j.trans && j.trans.from;
+    if (!reqAdr && j) reqAdr = j.userUID ?? j.user;
+    if (adrTo) reqAdr = adrTo;
+    if (!reqAdr) return { balance: 0, time: 0, confirms: 0 };
 
-      var reqAdr = j?.trans?.from ?? j.userUID ?? j.user;
-      if (adrTo) {
-        reqAdr = adrTo;
-      } 
-      var req = {
-        to    : 'peerPayCells',
-        req   : 'sendUserBalance',
-        reqId : reqId,
-        user  : reqAdr,
-        include  : 'self'  
-    }
-
-      console.log('bcasting request: ',req);
-      this.net.broadcast(req);
-
-      // Handle bcast replies;
-
-      this.net.on('mkyReply',mkyReply = (r) =>{
-        if (r.req == 'sendUserBalanceRes' && reqId == r.reqId && reqAdr == r.user && r.result ){
-          console.log('receptorReqUserBalance():: Got Response:: ', r,'bal::',bal);
-          let inBalance = this.extractBalance(r.balance,reqAdr);
-          if (bal.time === 0 ){  // first response
-             bal.confirms = 1;
-             bal.balance  = inBalance;
-          }
-          else if (r.balance.pledUnixTime > bal.time) {  // higher timestamp found use this one.
-             bal.confirms = 1;
-             bal.balance  = inBalance;
-          }
-          else if (r.balance.pledUnixTime === bal.time) {
-             if (inBalance != curBalance) {  // Error!!! all balances for same timestamp should be the same!
-                console.log(`Balance coruption encountered!`,req,r);
-                // throw error here.
-                clearTimeout(gtime);
-                this.net.removeListener('mkyReply', mkyReply);
-                bal.balance  = 0;
-                bal.confirms = 0;
-                bal.error    = 'CORUPTBALANCE';
-                resolve(bal);
-                return;
-             }
-             else {
-               bal.confirms += 1;
-               bal.balance = inBalance;
-             }
-          }
-          else {
-            return;
-          }
-          curBalance = inBalance;
-          bal.time   = r.balance.pledUnixTime;
-
-          var maxConf = maxTranCopies;
-          if (availTranNodes < maxTranCopies){
-             maxConf = availTranNodes;
-          } 
-          if (bal.confirms > maxConf - 1){
-            clearTimeout(gtime);
-            this.net.removeListener('mkyReply', mkyReply);
-            resolve(bal);
-          }
-        }
-      });
-    });
+    // Balance is derived from the union of confirmed history across peers,
+    // never from one replica's snapshot columns.  Those snapshots can differ
+    // between shards after an earlier concurrent-write race.
+    const tranList = await this.receptorReqUserTransactions({ userUID: reqAdr });
+    const sum = sumConfirmedHistory(Array.from(tranList.transactions.values()), reqAdr);
+    return {
+      balance: sum.balance,
+      time: sum.time,
+      confirms: tranList.peerCount || 0
+    };
   }
   receptorReqUserTransactions(j) {
     return new Promise((resolve) => {
@@ -1439,7 +1405,8 @@ class peerPaysObj {
       const uTrans = {
         result       : false,
         transactions : new Map(),   // key: pledTx, value: transaction object
-        warnings     : false
+        warnings     : false,
+        peerCount    : 0
       };
 
       const reqId = crypto.randomUUID();
@@ -1468,6 +1435,7 @@ class peerPaysObj {
         if (r.req === 'sendUserTransactionRes' && r.reqId === reqId && r.result) {
           console.log(`XXX-sendUserTransactionRes`,r.remIp,availTranNodes);
           nres += 1;
+          uTrans.peerCount = nres;
 
           for (const trans of r.transactions) {
             const key = trans.pledTx;

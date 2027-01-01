@@ -139,7 +139,7 @@ class PeerWebSocObj {
 
       // Check if it's an authentication message
       if (json.type === 'auth' && json.borgToken) {
-        this._handleAuthentication(ws, clientId, json.borgToken);
+        this._handleAuthentication(ws, clientId, json.borgToken, json);
         return;
       }
 
@@ -152,6 +152,20 @@ class PeerWebSocObj {
           message: 'Please authenticate with BorgToken first'
         });
         return;
+      }
+
+      // Message-bound tokens are required on signed requests.  Older
+      // connection-level messages that do not carry a borgToken continue to
+      // use the authenticated client identity above.
+      if (json.borgToken && json.msg) {
+        if (!this.checkBorgToken(json.borgToken, json)) {
+          this._sendToClient(ws, {
+            type: 'error',
+            error: 'Invalid BorgToken',
+            message: 'Request signature verification failed'
+          });
+          return;
+        }
       }
 
       // Check if there's a custom handler for this message type
@@ -173,10 +187,10 @@ class PeerWebSocObj {
     }
   }
 
-  _handleAuthentication(ws, clientId, borgToken) {
+  _handleAuthentication(ws, clientId, borgToken, authEnvelope = null) {
     try {
       // Verify the BorgToken
-      const result = this.checkBorgToken(borgToken);
+      const result = this.checkBorgToken(borgToken, authEnvelope || { borgToken });
       
       if (result === true) {
         // Authentication successful
@@ -239,12 +253,12 @@ class PeerWebSocObj {
     }
   }
 
-  checkBorgToken(borgToken) {
+  checkBorgToken(borgToken, envelope = null) {
     try {
       // Use the cell's net.verifyLogin if available
       if (this.cell && this.cell.net && this.cell.net.verifyLogin) {
-        const tok = {borgToken:borgToken};
-	const doTry = this.cell.net.verifyLogin(tok);
+        const tok = envelope || { borgToken };
+        const doTry = this.cell.net.verifyLogin(tok);
         if (doTry.result === true) {
           return true;
         }
@@ -256,7 +270,7 @@ class PeerWebSocObj {
       
       // Fallback verification (for testing)
       console.warn('Peer net.verifyLogin not available - using fallback verification');
-      if (borgToken.Address && borgToken.pubKey && borgToken.sesTok) {
+      if (borgToken.Address && borgToken.pubKey && borgToken.sesTok && borgToken.msgHash) {
         return true;
       }
       return false;
